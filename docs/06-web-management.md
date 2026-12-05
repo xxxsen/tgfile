@@ -5,6 +5,9 @@
 [`02-data-and-storage-model.md`](02-data-and-storage-model.md)，逻辑备份状态机见
 [`05-logical-backup.md`](05-logical-backup.md)。
 
+完整配置见[配置与权限](07-configuration.md)，本地体验入口见
+[本地开发与验证](11-development.md)。
+
 ## 1. 能力与边界
 
 管理入口固定为 `/_admin/`，由 tgfile 进程直接提供 HTML、CSS、原生 ES Module 和

@@ -4,6 +4,9 @@
 [`01-architecture.md`](01-architecture.md)，持久化模型见
 [`02-data-and-storage-model.md`](02-data-and-storage-model.md)。
 
+客户端配置和命令示例见 [S3 客户端使用](09-s3-usage.md)，备份与只读维护示例见
+[备份与维护](10-backup-and-maintenance.md)。
+
 ## 1. S3 能力
 
 | 能力 | 路由 | 认证 |
@@ -380,15 +383,15 @@ DeleteObjects：
 
 ## 9. 直链与其他 HTTP 能力
 
-| 能力 | 路由 | 认证 |
-|---|---|---|
-| 直链上传 | `POST /file/upload` | Basic + `file:write` |
-| 直链下载 | `GET /file/download/{key}` | 匿名 |
-| 直链元数据 | `GET /file/meta/{key}` | 匿名 |
-| 元数据 purge | `POST /file/purge` | Basic + `file:write` |
-| 逻辑备份 | `/backup/v2/*` | Basic + `backup:read/write` |
-| WebDAV Class 1/2 + sync | `/webdav/*` | Basic + `webdav:read/write` |
-| Web 管理后台 | `/_admin/*` | `admin:read/write` 派生的管理 Session + CSRF |
+| 能力 | 路由 | 认证 | 说明 |
+|---|---|---|---|
+| 直链上传 | `POST /file/upload` | Basic + `file:write` | 上传并返回稳定 key |
+| 直链下载 | `GET /file/download/{key}` | 匿名 | 下载文件，支持 Range |
+| 直链元数据 | `GET /file/meta/{key}` | 匿名 | 查询直链元数据 |
+| 元数据 purge | `POST /file/purge` | Basic + `file:write` | 清理没有删除状态的旧无引用元数据 |
+| 逻辑备份 | `/backup/v2/*` | Basic + `backup:read/write` | 异步导入导出、任务、归档下载和指标 |
+| WebDAV Class 1/2 + sync | `/webdav/*` | Basic + `webdav:read/write` | 映射 `webdav.root` |
+| Web 管理后台 | `/_admin/*` | `admin:read/write` 派生的管理 Session + CSRF | 浏览、下载、上传和逻辑备份 |
 
 直链下载只使用规范 `/defaults` 映射。Purge 只清理无引用且没有 Delete State 的旧 File；
 不会丢弃 durable 删除引用或删除 Telegram message。

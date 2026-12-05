@@ -5,6 +5,9 @@
 [`02-data-and-storage-model.md`](02-data-and-storage-model.md)，S3 与直链语义见
 [`03-core-flows-and-api.md`](03-core-flows-and-api.md)。
 
+配置方式见[配置与权限](07-configuration.md)，HTTP/CLI 使用示例见
+[备份与维护](10-backup-and-maintenance.md)。
+
 ## 1. 能力边界
 
 逻辑备份用于把当前可见的路径树、文件内容和稳定协议元数据迁移到新的 tgfile 数据库及
