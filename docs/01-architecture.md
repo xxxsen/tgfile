@@ -151,7 +151,7 @@ Google Drive 后端（`gdrive`）的稳定约束：
     `drive.file` 最小权限与专用根目录）；
   - `service_account`：面向 Google Workspace Shared Drive 或域范围委派（`subject`）的
     RS256 Service Account JWT；
-- 默认单块上限 64 MiB（可配置 `1 B`～`5 GiB`）；上传使用 Google Drive Resumable Upload
+- 默认单块上限 128 MiB（可配置 `1 B`～`5 GiB`）；上传使用 Google Drive Resumable Upload
   （分片大小为 256 KiB 的整数倍，默认 8 MiB），在单次上传会话内通过 `Content-Range: bytes */*`
   探测已提交偏移量进行幂等续传，不产生重复后端对象，失败时尽力 `DELETE` 清理未完成会话；
 - 所有请求携带 `supportsAllDrives=true`；`Init` 校验 `root_folder_id` 存在、为未回收目录，

@@ -432,7 +432,8 @@ func TestConfigValidationAndPureCreate(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, "gdrive", backend.Name())
-	require.Equal(t, defaultBlockSize, backend.MaxFileSize())
+	require.Equal(t, int64(128*1024*1024), backend.MaxFileSize())
+	require.Equal(t, DefaultBlockSize, backend.MaxFileSize())
 	policy := blockio.ResolveDeletePolicy(backend)
 	require.Zero(t, policy.Deadline)
 	require.Equal(t, defaultDeleteBatchSize, policy.BatchSize)
@@ -450,7 +451,7 @@ func TestConfigValidationAndPureCreate(t *testing.T) {
 			"service_account_file": saFile,
 			"root_folder_id":       "folder_123",
 			"drive_id":             "0Adrive_id",
-			"block_size":           128 * 1024 * 1024,
+			"block_size":           256 * 1024 * 1024,
 			"chunk_size":           512 * 1024,
 			"upload_concurrency":   8,
 			"delete_concurrency":   8,

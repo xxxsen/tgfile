@@ -28,7 +28,7 @@ const (
 	defaultAPIBaseURL    = "https://www.googleapis.com/drive/v3"
 	defaultUploadBaseURL = "https://www.googleapis.com/upload/drive/v3"
 
-	defaultBlockSize         int64 = 64 * 1024 * 1024
+	DefaultBlockSize         int64 = 128 * 1024 * 1024
 	maxBlockSize             int64 = 5 * 1024 * 1024 * 1024
 	chunkSizeGranularity     int64 = 256 * 1024
 	defaultChunkSize         int64 = 8 * 1024 * 1024
@@ -154,7 +154,7 @@ func applySizeAndConcurrencyLimits(cfg *config, out *parsedConfig) error {
 func applyBlockAndChunkSizes(cfg *config, out *parsedConfig) error {
 	blockSize := cfg.BlockSize
 	if blockSize == 0 {
-		blockSize = defaultBlockSize
+		blockSize = DefaultBlockSize
 	}
 	if blockSize < 1 || blockSize > maxBlockSize {
 		return fmt.Errorf("%w: must be between 1 and %d", errInvalidBlockSize, maxBlockSize)

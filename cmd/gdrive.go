@@ -283,7 +283,7 @@ func writeGDriveBotConfigSnippet(stdout io.Writer, clientID, clientSecret, refre
 			"client_secret":  clientSecret,
 			"refresh_token":  refreshToken,
 			"root_folder_id": rootFolderID,
-			"block_size":     67108864,
+			"block_size":     gdrive.DefaultBlockSize,
 		},
 	}
 	encoder := json.NewEncoder(stdout)

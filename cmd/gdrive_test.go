@@ -120,6 +120,7 @@ func TestGDriveAuthFlowExchangesCodeAndCreatesRootFolder(t *testing.T) {
 	require.Equal(t, "oauth2", output.BotConfig["auth_type"])
 	require.Equal(t, "fresh-refresh-token", output.BotConfig["refresh_token"])
 	require.Equal(t, "folder_created_999", output.BotConfig["root_folder_id"])
+	require.Equal(t, float64(gdrive.DefaultBlockSize), output.BotConfig["block_size"])
 }
 
 func TestGDriveAuthCLIValidationAndCheckConfigNoSideEffects(t *testing.T) {
