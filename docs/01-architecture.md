@@ -74,7 +74,7 @@ Directory 事务完成。
 | `db` | migration 规划、账本、checksum 和 schema 指纹校验 |
 | `migrations` | 按版本嵌入二进制的业务 DDL 与精确 legacy schema 画像 |
 | `s3checksum` | S3 checksum 算法、Base64 摘要校验、CRC 合并和 Composite 聚合 |
-| `blockio` | Telegram、localfile、mem 内容后端及可逆字节旋转 |
+| `blockio` | Telegram、Google Drive、localfile、mem 内容后端及可逆字节旋转 |
 | `maintenance` | 不初始化在线依赖的 SQLite 只读审计 |
 | `backupfmt` | 独立于数据库和后端的 `.tgfb` 格式、摘要及资源限制 |
 | `backupmgr` | 逻辑备份 Job、幂等、异步执行、恢复、清理和低基数指标 |
@@ -142,7 +142,24 @@ Telegram 后端的稳定约束：
 - 上传和删除分别串行；相邻上传按配置间隔，相邻删除至少间隔一秒；
 - 删除引用绑定当前 bot、chat 和 message，解析时拒绝未知字段和身份不匹配；
 - `deleteMessages` 每批最多 100 条，安全删除截止窗口为 47 小时（Telegram 普通消息限制为
-  48 小时）；`localfile` 和 `mem` 后端无删除截止时间限制。
+  48 小时）；`gdrive`、`localfile` 和 `mem` 后端无删除截止时间限制。
+
+Google Drive 后端（`gdrive`）的稳定约束：
+
+- 基于标准 `net/http` 与 Go 标准库加密原语实现 Google Drive API v3，支持两种认证模式：
+  - `oauth2`：面向个人 Google / Google One 账号的 OAuth 2.0 Refresh Token（推荐配合
+    `drive.file` 最小权限与专用根目录）；
+  - `service_account`：面向 Google Workspace Shared Drive 或域范围委派（`subject`）的
+    RS256 Service Account JWT；
+- 默认单块上限 64 MiB（可配置 `1 B`～`5 GiB`）；上传使用 Google Drive Resumable Upload
+  （分片大小为 256 KiB 的整数倍，默认 8 MiB），在单次上传会话内通过 `Content-Range: bytes */*`
+  探测已提交偏移量进行幂等续传，不产生重复后端对象，失败时尽力 `DELETE` 清理未完成会话；
+- 所有请求携带 `supportsAllDrives=true`；`Init` 校验 `root_folder_id` 存在、为未回收目录，
+  并在配置 `drive_id` 时校验归属；
+- 下载使用 `alt=media` 与标准 HTTP `Range`，`pos > 0` 时严格校验 `206` 与 `Content-Range`；
+- 删除引用绑定 `root_folder_id`、`drive_id` 与 `file_id`，解析拒绝未知字段和身份不匹配；
+  并发调用 `DELETE` 永久删除，`404` 视为幂等成功，`403 rateLimitExceeded` /
+  `userRateLimitExceeded` 映射为可重试限流错误（`429` + `Retry-After`），无 47 小时过期限制。
 
 FileKey 和 DeleteRef 都是后端数据，日志和外部响应不得输出其完整值。
 

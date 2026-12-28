@@ -11,21 +11,21 @@ import (
 	"time"
 
 	"github.com/xxxsen/tgfile/blockio"
-
-	// Ensure built-in BlockIO constructors are registered for offline audit config inspection.
-	_ "github.com/xxxsen/tgfile/blockio/register"
+	blockioreg "github.com/xxxsen/tgfile/blockio/register"
 )
 
 var errDatabaseFileMissing = errors.New("config db_file is empty")
 
 type AuditConfig struct {
-	DatabaseFile   string
-	S3Buckets      []AuditBucket
-	BackendKind    string
-	DeleteDeadline time.Duration
-	BackupWorkDir  string
-	TelegramBotID  int64
-	TelegramChatID int64
+	DatabaseFile       string
+	S3Buckets          []AuditBucket
+	BackendKind        string
+	DeleteDeadline     time.Duration
+	BackupWorkDir      string
+	TelegramBotID      int64
+	TelegramChatID     int64
+	GDriveRootFolderID string
+	GDriveDriveID      string
 }
 
 func DatabaseFileFromConfig(file string) (string, error) {
@@ -77,16 +77,33 @@ func ReadAuditConfig(file string) (*AuditConfig, error) {
 		buckets = append(buckets, AuditBucket{Name: bucket.Name, ACL: bucket.ACL})
 	}
 	botID, chatID := parseTelegramAuditIdentity(value.BotConfig)
+	gdriveRootFolderID, gdriveDriveID := parseGDriveAuditIdentity(value.BotConfig)
 	deleteDeadline := resolveAuditConfigDeleteDeadline(value.BotKind, value.BotConfig)
 	return &AuditConfig{
-		DatabaseFile:   value.DatabaseFile,
-		S3Buckets:      buckets,
-		BackendKind:    value.BotKind,
-		DeleteDeadline: deleteDeadline,
-		BackupWorkDir:  workDir,
-		TelegramBotID:  botID,
-		TelegramChatID: chatID,
+		DatabaseFile:       value.DatabaseFile,
+		S3Buckets:          buckets,
+		BackendKind:        value.BotKind,
+		DeleteDeadline:     deleteDeadline,
+		BackupWorkDir:      workDir,
+		TelegramBotID:      botID,
+		TelegramChatID:     chatID,
+		GDriveRootFolderID: gdriveRootFolderID,
+		GDriveDriveID:      gdriveDriveID,
 	}, nil
+}
+
+func parseGDriveAuditIdentity(raw json.RawMessage) (string, string) {
+	if len(raw) == 0 {
+		return "", ""
+	}
+	var gdConfig struct {
+		RootFolderID string `json:"root_folder_id"`
+		DriveID      string `json:"drive_id"`
+	}
+	if err := json.Unmarshal(raw, &gdConfig); err != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(gdConfig.RootFolderID), strings.TrimSpace(gdConfig.DriveID)
 }
 
 func parseTelegramAuditIdentity(raw json.RawMessage) (int64, int64) {
@@ -108,6 +125,7 @@ func parseTelegramAuditIdentity(raw json.RawMessage) (int64, int64) {
 }
 
 func resolveAuditConfigDeleteDeadline(botKind string, rawBotConfig json.RawMessage) time.Duration {
+	blockioreg.Register()
 	kind := botKind
 	if kind == "" {
 		kind = "telegram"

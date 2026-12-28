@@ -125,6 +125,73 @@ bucket ACL：
 `s3.multipart_expire_hours` 控制未完成 Multipart Upload 的有效期。缺省或配置为 `0`
 时使用 24 小时，显式值只能为 1～24；到期的暂存 part 会进入异步删除状态机。
 
+### 3.1 Google Drive 后端（`bot_kind: "gdrive"`）
+
+支持 `oauth2`（个人 Google / Google One，包括 Google AI Ultra 共享存储池）和
+`service_account`（Google Workspace Shared Drive 或域范围委派）两种模式，两者字段互斥，
+严格拒绝未知字段：
+
+**OAuth 2.0（个人账号 / 家庭组专用小号，推荐 `drive.file` 最小权限）：**
+
+1. 在 Google Cloud Console 启用 Google Drive API，创建 OAuth 2.0 Desktop Client，并将
+   OAuth Consent Screen 切为 `In Production`（`Testing` 模式下 Refresh Token 仅 7 天有效）。
+2. 运行内置辅助命令完成 PKCE 授权并创建归属当前应用的根目录（`drive.file` 权限下应用只能
+   写入由自身创建的目录）：
+
+```bash
+./tgfile gdrive auth \
+  --client-id="xxxx.apps.googleusercontent.com" \
+  --client-secret="GOCSPX-xxxx" \
+  --folder-name="tgfile-blocks"
+```
+
+也可通过环境变量 `TGFILE_GDRIVE_CLIENT_ID`、`TGFILE_GDRIVE_CLIENT_SECRET` 传入凭据；
+远程服务器可通过 SSH 端口转发配合 `--listen=127.0.0.1:8085` 完成回调。
+
+```json
+{
+  "bot_kind": "gdrive",
+  "bot_config": {
+    "auth_type": "oauth2",
+    "client_id": "xxxx.apps.googleusercontent.com",
+    "client_secret": "GOCSPX-xxxx",
+    "refresh_token": "1//xxxx",
+    "root_folder_id": "1AbCdEfGhIjKlMnOpQrStUvWxYz",
+    "block_size": 67108864,
+    "chunk_size": 8388608,
+    "upload_concurrency": 4,
+    "delete_concurrency": 4,
+    "delete_batch_size": 20
+  }
+}
+```
+
+**Service Account（Google Workspace Shared Drive / Domain-Wide Delegation）：**
+
+独立 Service Account 默认无个人 Drive 存储空间，必须配合共享云端硬盘（`drive_id` +
+`root_folder_id`）或域范围委派（`subject`）使用：
+
+```json
+{
+  "bot_kind": "gdrive",
+  "bot_config": {
+    "auth_type": "service_account",
+    "service_account_file": "/config/gdrive-sa.json",
+    "subject": "",
+    "drive_id": "0Axxxxxxxxxx",
+    "root_folder_id": "1AbCdEfGhIjKlMnOpQrStUvWxYz",
+    "block_size": 67108864
+  }
+}
+```
+
+关键参数约束：
+
+- `block_size`：缺省 `67108864`（64 MiB），范围 `1`～`5 GiB`；
+- `chunk_size`：Resumable Upload 分片大小，缺省 `8388608`（8 MiB），须为 `256 KiB` 整数倍且不超过 `256 MiB`；
+- `upload_concurrency`（1～32，默认 4）、`delete_concurrency`（1～16，默认 4）、`delete_batch_size`（1～100，默认 20）；
+- Google 单账号每 24 小时滚动上传上限为 750 GB；使用 `drive.file` 时不要删除对应的 GCP OAuth Client ID。
+
 ## 4. WebDAV
 
 WebDAV 使用 `user_info` 中的 Basic Auth 凭据，并由 `webdav:read` / `webdav:write`

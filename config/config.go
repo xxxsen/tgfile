@@ -20,9 +20,7 @@ import (
 
 	"github.com/xxxsen/tgfile/authz"
 	"github.com/xxxsen/tgfile/blockio"
-
-	// Ensure built-in BlockIO specs are registered for offline config validation.
-	_ "github.com/xxxsen/tgfile/blockio/register"
+	blockioreg "github.com/xxxsen/tgfile/blockio/register"
 )
 
 type BotConfig struct { // 默认的配置
@@ -831,6 +829,7 @@ func (c *Config) validateS3() error {
 }
 
 func (c *Config) validateBlockIO() (blockio.IBlockIO, error) {
+	blockioreg.Register()
 	backend, err := blockio.Create(c.BotKind, c.BotInfo)
 	if err != nil {
 		return nil, fmt.Errorf(

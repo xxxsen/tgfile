@@ -711,3 +711,60 @@ func TestValidateBackendGenericBlockSizeAndErrors(t *testing.T) {
 
 	require.Equal(t, int64(1<<63-1), maxObjectSizeForBlockSize(1<<55))
 }
+
+func TestValidateGDriveConfigurationAndSecretRedaction(t *testing.T) {
+	root := t.TempDir()
+	clientSecret := t.Name() + "-client-secret"
+	refreshValue := t.Name() + "-refresh-token"
+	value := &Config{
+		Bind:    ":9901",
+		DBFile:  filepath.Join(root, "data.db"),
+		BotKind: "gdrive",
+		BotInfo: map[string]any{
+			"auth_type":      "oauth2",
+			"client_id":      "cid",
+			"client_secret":  clientSecret,
+			"refresh_token":  refreshValue,
+			"root_folder_id": "folder_abc",
+			"block_size":     64 * 1024 * 1024,
+		},
+		S3: S3Config{
+			Enable:        true,
+			MaxObjectSize: 5 * 1024 * 1024 * 1024,
+			Buckets:       []S3BucketConfig{{Name: "private-data", ACL: "private"}},
+		},
+	}
+	require.NoError(t, value.Validate())
+
+	var output bytes.Buffer
+	encoderConfig := zap.NewProductionEncoderConfig()
+	log := zap.New(zapcore.NewCore(
+		zapcore.NewJSONEncoder(encoderConfig),
+		zapcore.AddSync(&output),
+		zap.DebugLevel,
+	))
+	log.Info("config", value.SafeLogFields()...)
+	logged := output.String()
+	require.NotContains(t, logged, clientSecret)
+	require.NotContains(t, logged, refreshValue)
+	require.Contains(t, logged, `"bot_kind":"gdrive"`)
+
+	tooLarge := *value
+	tooLarge.BotInfo = map[string]any{
+		"auth_type":      "oauth2",
+		"client_id":      "cid",
+		"client_secret":  clientSecret,
+		"refresh_token":  refreshValue,
+		"root_folder_id": "folder_abc",
+		"block_size":     1024,
+	}
+	tooLarge.S3.MaxObjectSize = maxFilePartCount*1024 + 1
+	require.ErrorIs(t, tooLarge.Validate(), errInvalidConfig)
+
+	badGDrive := *value
+	badGDrive.BotInfo = map[string]any{
+		"auth_type": "oauth2",
+		"client_id": "cid",
+	}
+	require.ErrorIs(t, badGDrive.Validate(), errInvalidConfig)
+}
