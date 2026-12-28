@@ -117,8 +117,10 @@ bucket ACL：
 
 同一实例的 Telegram 上传请求串行执行，相邻上传的开始时间至少间隔配置值；删除请求也
 串行执行，相邻删除的开始时间至少间隔一秒。因此 `bot_config.upload_min_interval_ms`
-不能小于 `1000`。配置不会兼容旧的单一 `s3.bucket` 字段，bucket 必须显式写入
-`s3.buckets` 并指定 ACL。
+不能小于 `1000`。各后端的 `bot_config`、单块上限和本地数据目录由 `blockio.Create`
+无副作用构造出的后端实例直接提供，S3 `max_object_size`、WebDAV 与管理后台的
+`max_upload_size` 均按当前后端的单块上限乘以单文件最大分片数（100,000）校验。配置不会
+兼容旧的单一 `s3.bucket` 字段，bucket 必须显式写入 `s3.buckets` 并指定 ACL。
 
 `s3.multipart_expire_hours` 控制未完成 Multipart Upload 的有效期。缺省或配置为 `0`
 时使用 24 小时，显式值只能为 1～24；到期的暂存 part 会进入异步删除状态机。

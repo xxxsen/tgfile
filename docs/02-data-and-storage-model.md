@@ -234,8 +234,8 @@ stateDiagram-v2
     deleting --> pending: "临时错误或 lease 过期"
     deleting --> deleted: "后端确认成功"
     deleting --> failed: "永久错误"
-    pending --> expired: "到达 47 小时截止时间"
-    deleting --> expired: "重试将越过截止时间"
+    pending --> expired: "到达后端删除截止时间（如 Telegram 47h）"
+    deleting --> expired: "重试将越过后端删除截止时间"
 ```
 
 终态不会自动清除 File/Part。普通 purge 也不能删除拥有 Delete State 的记录。
@@ -356,7 +356,7 @@ Mapping 时逐一检查 source File；仍被有效 Mapping/Composite/active uplo
 只读 audit 除基础 File/Part/Mapping 完整性外，还报告：
 
 - S3 Metadata 总数、孤立 Metadata 和每个 bucket 缺少 Metadata 的历史 Mapping 数；
-- Delete State 各状态数量、最老 pending、过期 lease、48 小时内可处理数；
+- Delete State 各状态数量、最老 pending、过期 lease、在各自后端删除窗口内的可处理数；
 - Delete State 缺少 Part、backend kind 不匹配；
 - private bucket FileID 是否同时出现在 public-read bucket 或 `/defaults`。
 - Multipart upload/part 状态、过期 active upload、长期 completing 和孤立控制行；

@@ -26,6 +26,18 @@ func (r *rotateIO) MaxFileSize() int64 {
 	return r.impl.MaxFileSize()
 }
 
+func (r *rotateIO) DeletePolicy() DeletePolicy {
+	return ResolveDeletePolicy(r.impl)
+}
+
+func (r *rotateIO) LocalDataDirs() []string {
+	return ResolveLocalDataDirs(r.impl)
+}
+
+func (r *rotateIO) Init(ctx context.Context) error {
+	return Init(ctx, r.impl)
+}
+
 func (r *rotateIO) Upload(ctx context.Context, reader io.Reader) (*UploadResult, error) {
 	reader = newRotateReadCloser(io.NopCloser(reader), r.rotateVal)
 	result, err := r.impl.Upload(ctx, reader)

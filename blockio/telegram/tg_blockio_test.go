@@ -18,6 +18,8 @@ import (
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	lru "github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/stretchr/testify/require"
+
+	"github.com/xxxsen/tgfile/blockio"
 )
 
 func TestDefaultHTTPClientTimeouts(t *testing.T) {
@@ -450,4 +452,38 @@ func TestUploadsAreSerializedAndStartAtLeastOneSecondApart(t *testing.T) {
 	require.Len(t, starts, 2)
 	require.GreaterOrEqual(t, starts[1].Sub(starts[0]), time.Second-20*time.Millisecond)
 	startsMu.Unlock()
+}
+
+func TestCreateHoldsPolicyAndHasNoNetworkSideEffectsUntilInit(t *testing.T) {
+	backend, err := blockio.Create("telegram", map[string]any{
+		"chatid": 1,
+		"token":  "secret-token",
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(defaultMaxFileSize), backend.MaxFileSize())
+	policy := blockio.ResolveDeletePolicy(backend)
+	require.Equal(t, defaultDeleteDeadline, policy.Deadline)
+	require.Equal(t, maxDeleteBatchSize, policy.BatchSize)
+	require.Equal(t, blockio.DefaultDeleteTimeout, policy.Timeout)
+	require.Equal(t, telegramDeletePolicy, blockio.ResolveDeletePolicy(&tgBlockIO{}))
+
+	_, err = backend.Upload(t.Context(), strings.NewReader("data"))
+	require.ErrorIs(t, err, errNotInitialized)
+	_, err = backend.Download(t.Context(), "file-key", 0)
+	require.ErrorIs(t, err, errNotInitialized)
+	err = backend.DeleteBlocks(t.Context(), []string{`{"v":1,"bot_id":1,"chat_id":1,"message_id":1}`})
+	require.ErrorIs(t, err, errNotInitialized)
+
+	_, err = blockio.Create("telegram", map[string]any{"token": "secret-token"})
+	require.ErrorIs(t, err, errChatIDZero)
+
+	_, err = blockio.Create("telegram", map[string]any{"chatid": 1, "token": "   "})
+	require.ErrorIs(t, err, errTokenEmpty)
+
+	_, err = blockio.Create("telegram", map[string]any{
+		"chatid":                 1,
+		"token":                  "secret-token",
+		"upload_min_interval_ms": 999,
+	})
+	require.ErrorIs(t, err, errUploadInterval)
 }

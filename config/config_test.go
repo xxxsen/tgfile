@@ -116,6 +116,7 @@ func TestValidateS3AndTelegramConfiguration(t *testing.T) {
 		{
 			name: "object size beyond part limit",
 			mutate: func(config *Config) {
+				const telegramBlockSize int64 = 20 * 1024 * 1024
 				config.S3.MaxObjectSize = maxFilePartCount*telegramBlockSize + 1
 			},
 		},
@@ -643,4 +644,70 @@ func TestValidateIOCacheRejectsOverlapThroughSymlinkAncestor(t *testing.T) {
 		Backup: BackupConfig{WorkDir: filepath.Join(root, "backup")},
 	}
 	require.ErrorIs(t, value.Validate(), errInvalidConfig)
+}
+
+func TestValidateBackendGenericBlockSizeAndErrors(t *testing.T) {
+	root := t.TempDir()
+	newLocal := func(blockSize int64) *Config {
+		return &Config{
+			BotKind: "localfile",
+			BotInfo: map[string]any{
+				"dir":        filepath.Join(root, "blocks"),
+				"block_size": blockSize,
+			},
+			DBFile: filepath.Join(root, "data.db"),
+			UserInfo: map[string]string{
+				"operator": "secret",
+			},
+			UserPermission: map[string][]string{
+				"operator": {"all:write"},
+			},
+			ExternalOrigins: []string{"http://localhost"},
+			S3: S3Config{
+				Enable:  true,
+				Buckets: []S3BucketConfig{{Name: "private-data", ACL: "private"}},
+			},
+			Webdav: WebdavConfig{Enable: true, MaxUploadSize: 1024},
+			Admin:  AdminConfig{Enable: true, MaxUploadSize: 1024},
+		}
+	}
+
+	largeBlock := newLocal(128 * 1024 * 1024)
+	largeBlock.S3.MaxObjectSize = maxFilePartCount*20*1024*1024 + 1
+	require.NoError(t, largeBlock.Validate())
+
+	smallS3 := newLocal(1024)
+	smallS3.S3.MaxObjectSize = maxFilePartCount*1024 + 1
+	require.ErrorIs(t, smallS3.Validate(), errInvalidConfig)
+
+	smallWebDAV := newLocal(1024)
+	smallWebDAV.Webdav.MaxUploadSize = maxFilePartCount*1024 + 1
+	require.ErrorIs(t, smallWebDAV.Validate(), errInvalidConfig)
+
+	smallAdmin := newLocal(1024)
+	smallAdmin.Admin.MaxUploadSize = maxFilePartCount*1024 + 1
+	require.ErrorIs(t, smallAdmin.Validate(), errInvalidConfig)
+
+	unknown := newLocal(1024)
+	unknown.BotKind = "unsupported"
+	require.ErrorIs(t, unknown.Validate(), errInvalidConfig)
+
+	badLocal := newLocal(-1)
+	require.ErrorIs(t, badLocal.Validate(), errInvalidConfig)
+
+	emptyLocalDir := &Config{
+		BotKind: "localfile",
+		BotInfo: map[string]any{},
+		DBFile:  filepath.Join(root, "data.db"),
+	}
+	require.ErrorIs(t, emptyLocalDir.Validate(), errInvalidConfig)
+
+	memCfg := &Config{
+		BotKind: "mem",
+		BotInfo: map[string]any{"block_size": 1024 * 1024},
+		DBFile:  filepath.Join(root, "data.db"),
+	}
+	require.NoError(t, memCfg.Validate())
+
+	require.Equal(t, int64(1<<63-1), maxObjectSizeForBlockSize(1<<55))
 }

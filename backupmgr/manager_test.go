@@ -887,3 +887,133 @@ func queryString(
 	require.NoError(t, rows.Scan(&result))
 	return result
 }
+
+func TestLogicalBackupImportsIntoLargerBlockSizeBackend(t *testing.T) {
+	const (
+		sourceBlockSize = 1024 * 1024
+		targetBlockSize = 4 * 1024 * 1024
+	)
+	sourceDB, sourceFiles := newBackupTestStorage(t, sourceBlockSize)
+	physicalContent := bytes.Repeat([]byte("0123456789abcdef"), 160*1024)
+	physicalID, err := sourceFiles.CreateFile(
+		t.Context(),
+		int64(len(physicalContent)),
+		bytes.NewReader(physicalContent),
+	)
+	require.NoError(t, err)
+	require.NoError(t, sourceFiles.CreateFileLink(
+		t.Context(),
+		"/bucket/physical.bin",
+		physicalID,
+		int64(len(physicalContent)),
+		false,
+	))
+
+	partOne := bytes.Repeat([]byte("A"), 5*1024*1024)
+	partTwo := bytes.Repeat([]byte("BCDE"), 300*1024)
+	upload, err := sourceFiles.CreateMultipartUpload(t.Context(), &filemgr.CreateMultipartRequest{
+		Bucket:      "bucket",
+		Key:         "composite.bin",
+		Metadata:    &entity.S3ObjectMetadata{UserMetadata: "{}"},
+		ExpireAfter: time.Hour,
+	})
+	require.NoError(t, err)
+	first := createBackupMultipartPart(t, sourceFiles, upload, 1, partOne)
+	second := createBackupMultipartPart(t, sourceFiles, upload, 2, partTwo)
+	expectedComposite := append(bytes.Clone(partOne), partTwo...)
+	fullHash, err := s3checksum.NewHash(upload.Algorithm)
+	require.NoError(t, err)
+	_, err = fullHash.Write(expectedComposite)
+	require.NoError(t, err)
+	finalChecksum := s3checksum.SumBase64(fullHash)
+	expectedSize := int64(len(expectedComposite))
+	_, err = sourceFiles.CompleteMultipartUpload(t.Context(), &filemgr.CompleteMultipartRequest{
+		UploadID: upload.UploadID,
+		Bucket:   upload.Bucket,
+		Key:      upload.Key,
+		Parts: []filemgr.CompleteMultipartPart{
+			{
+				PartNumber:        1,
+				ETag:              first.ETag,
+				ChecksumAlgorithm: upload.Algorithm,
+				ChecksumValue:     first.ChecksumValue,
+			},
+			{
+				PartNumber:        2,
+				ETag:              second.ETag,
+				ChecksumAlgorithm: upload.Algorithm,
+				ChecksumValue:     second.ChecksumValue,
+			},
+		},
+		FinalChecksumAlgorithm: upload.Algorithm,
+		FinalChecksum:          finalChecksum,
+		ChecksumType:           upload.ChecksumType,
+		ExpectedSize:           &expectedSize,
+	})
+	require.NoError(t, err)
+
+	sourceManager := newBackupTestManager(t, sourceDB, sourceFiles, filepath.Join(t.TempDir(), "src-work"))
+	exportJob, err := sourceManager.CreateExport(t.Context(), backupmgr.CreateExportRequest{
+		Owner: "operator", IdempotencyKey: "export-cross-block-size", Scope: "/bucket",
+	})
+	require.NoError(t, err)
+	exportJob, err = sourceManager.ProcessUntilTerminal(t.Context(), exportJob.JobID)
+	require.NoError(t, err)
+	require.Equal(t, "succeeded", exportJob.State)
+	artifact, _, err := sourceManager.Artifact(t.Context(), exportJob.JobID)
+	require.NoError(t, err)
+
+	targetDB, targetFiles := newBackupTestStorage(t, targetBlockSize)
+	targetManager := newBackupTestManager(t, targetDB, targetFiles, filepath.Join(t.TempDir(), "dst-work"))
+	raw, err := os.ReadFile(artifact)
+	require.NoError(t, err)
+	importJob, err := targetManager.CreateImport(t.Context(), backupmgr.CreateImportRequest{
+		Owner: "operator", IdempotencyKey: "import-cross-block-size", ConflictPolicy: "fail",
+		ContentLength: int64(len(raw)), ArtifactSHA256: fileSHA256(t, artifact),
+		Body: bytes.NewReader(raw),
+	})
+	require.NoError(t, err)
+	importJob, err = targetManager.ProcessUntilTerminal(t.Context(), importJob.JobID)
+	require.NoError(t, err)
+	require.Equal(t, "succeeded", importJob.State)
+
+	for path, want := range map[string][]byte{
+		"/bucket/physical.bin":  physicalContent,
+		"/bucket/composite.bin": expectedComposite,
+	} {
+		meta, err := targetFiles.StatFileLink(t.Context(), path)
+		require.NoError(t, err)
+		stream, err := targetFiles.OpenFile(t.Context(), meta.FileId)
+		require.NoError(t, err)
+		got, err := io.ReadAll(stream)
+		require.NoError(t, err)
+		require.Equal(t, want, got, path)
+
+		for _, offset := range []int64{
+			0,
+			sourceBlockSize - 1,
+			sourceBlockSize,
+			sourceBlockSize + 17,
+			int64(len(want)) - 17,
+			int64(len(want)),
+		} {
+			if offset < 0 || offset > int64(len(want)) {
+				continue
+			}
+			pos, err := stream.Seek(offset, io.SeekStart)
+			require.NoError(t, err)
+			require.Equal(t, offset, pos)
+			expectedSlice := want[offset:min(int64(len(want)), offset+32)]
+			if len(expectedSlice) == 0 {
+				_, readErr := stream.Read(make([]byte, 1))
+				require.ErrorIs(t, readErr, io.EOF, path)
+				continue
+			}
+			buf := make([]byte, len(expectedSlice))
+			_, readErr := io.ReadFull(stream, buf)
+			require.NoError(t, readErr, path)
+			require.Equal(t, expectedSlice, buf, path)
+		}
+		require.NoError(t, stream.Close())
+	}
+}

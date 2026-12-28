@@ -12,7 +12,23 @@ import (
 )
 
 type fakeIO struct {
-	data []byte
+	data      []byte
+	policy    DeletePolicy
+	localDirs []string
+	initCalls int
+}
+
+func (f *fakeIO) DeletePolicy() DeletePolicy {
+	return f.policy
+}
+
+func (f *fakeIO) LocalDataDirs() []string {
+	return f.localDirs
+}
+
+func (f *fakeIO) Init(_ context.Context) error {
+	f.initCalls++
+	return nil
 }
 
 func (f *fakeIO) Name() string {
@@ -78,4 +94,45 @@ func TestRotateIO(t *testing.T) {
 			assert.Equal(t, raw[randpos:], down)
 		}
 	}
+}
+
+func TestRotateIOForwardsCapabilitiesAndInit(t *testing.T) {
+	want := DeletePolicy{
+		Deadline:  12 * time.Hour,
+		BatchSize: 25,
+		Timeout:   45 * time.Second,
+	}
+	base := &fakeIO{
+		policy:    want,
+		localDirs: []string{"/tmp/blocks"},
+	}
+	wrapped := NewRotateIO(base, 7)
+	assert.Equal(t, want, ResolveDeletePolicy(wrapped))
+	assert.Equal(t, want, ResolveDeletePolicy(NewRotateIO(base, 0)))
+	assert.Equal(t, []string{"/tmp/blocks"}, ResolveLocalDataDirs(wrapped))
+	assert.NoError(t, Init(context.Background(), wrapped))
+	assert.Equal(t, 1, base.initCalls)
+}
+
+func TestResolveDeletePolicyNormalization(t *testing.T) {
+	defaults := DeletePolicy{
+		Deadline:  0,
+		BatchSize: DefaultDeleteBatchSize,
+		Timeout:   DefaultDeleteTimeout,
+	}
+	assert.Equal(t, defaults, ResolveDeletePolicy(nil))
+	assert.Nil(t, ResolveLocalDataDirs(nil))
+	assert.NoError(t, Init(context.Background(), nil))
+	assert.Equal(t, defaults, ResolveDeletePolicy(&fakeIO{
+		policy: DeletePolicy{
+			Deadline:  -time.Hour,
+			BatchSize: -1,
+			Timeout:   -time.Second,
+		},
+	}))
+}
+
+func TestCreateUnknownTypeReturnsErrTypeNotFound(t *testing.T) {
+	_, err := Create("does-not-exist", nil)
+	assert.ErrorIs(t, err, ErrTypeNotFound)
 }

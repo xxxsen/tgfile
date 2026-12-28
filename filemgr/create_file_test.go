@@ -341,3 +341,89 @@ func backupPartTestManifest() (*backupfmt.Manifest, backupfmt.Part) {
 		}},
 	}, part
 }
+
+func TestFileStreamReadsAndSeeksAcrossChangedBlockSize(t *testing.T) {
+	manager, block, _ := newCreateFileTestManager(t, 4)
+	content := []byte("0123456789abcde")
+	fileID, err := manager.CreateFile(t.Context(), int64(len(content)), bytes.NewReader(content))
+	require.NoError(t, err)
+
+	for _, nextBlockSize := range []int64{16, 2} {
+		block.maxSize = nextBlockSize
+		reader, err := manager.OpenFile(t.Context(), fileID)
+		require.NoError(t, err)
+		actual, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		require.Equal(t, content, actual)
+
+		for offset := int64(0); offset <= int64(len(content)); offset++ {
+			pos, err := reader.Seek(offset, io.SeekStart)
+			require.NoError(t, err)
+			require.Equal(t, offset, pos)
+			tail, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			require.Equal(t, content[offset:], tail)
+		}
+		require.NoError(t, reader.Close())
+	}
+}
+
+func TestFileStreamLegacyUnknownPartSizeFallback(t *testing.T) {
+	manager, _, databaseClient := newCreateFileTestManager(t, 4)
+	content := []byte("abcdefghijk")
+	fileID, err := manager.CreateFile(t.Context(), int64(len(content)), bytes.NewReader(content))
+	require.NoError(t, err)
+	_, err = databaseClient.ExecContext(
+		t.Context(),
+		"UPDATE tg_file_part_tab SET file_part_size = -1 WHERE file_id = ?",
+		fileID,
+	)
+	require.NoError(t, err)
+
+	reader, err := manager.OpenFile(t.Context(), fileID)
+	require.NoError(t, err)
+	defer reader.Close()
+	actual, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Equal(t, content, actual)
+
+	pos, err := reader.Seek(5, io.SeekStart)
+	require.NoError(t, err)
+	require.Equal(t, int64(5), pos)
+	tail, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Equal(t, content[5:], tail)
+}
+
+func TestFileStreamDetectsTruncatedAndOversizedPart(t *testing.T) {
+	t.Run("truncated part", func(t *testing.T) {
+		manager, block, _ := newCreateFileTestManager(t, 4)
+		fileID, err := manager.CreateFile(t.Context(), 8, bytes.NewReader([]byte("abcdefgh")))
+		require.NoError(t, err)
+		block.mutex.Lock()
+		block.parts[block.order[0]] = []byte("abc")
+		block.mutex.Unlock()
+
+		reader, err := manager.OpenFile(t.Context(), fileID)
+		require.NoError(t, err)
+		defer reader.Close()
+		_, err = io.ReadAll(reader)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	})
+
+	t.Run("oversized part", func(t *testing.T) {
+		manager, block, _ := newCreateFileTestManager(t, 4)
+		fileID, err := manager.CreateFile(t.Context(), 8, bytes.NewReader([]byte("abcdefgh")))
+		require.NoError(t, err)
+		block.mutex.Lock()
+		block.parts[block.order[0]] = []byte("abcdEXTRA")
+		block.mutex.Unlock()
+
+		reader, err := manager.OpenFile(t.Context(), fileID)
+		require.NoError(t, err)
+		defer reader.Close()
+		_, err = io.ReadAll(reader)
+		require.ErrorIs(t, err, ErrCacheSourceSizeMismatch)
+		require.Contains(t, err.Error(), "part_end=4")
+	})
+}

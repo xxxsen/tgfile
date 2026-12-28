@@ -8,6 +8,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/xxxsen/tgfile/blockio"
+
+	// Ensure built-in BlockIO constructors are registered for offline audit config inspection.
+	_ "github.com/xxxsen/tgfile/blockio/register"
 )
 
 var errDatabaseFileMissing = errors.New("config db_file is empty")
@@ -16,6 +22,7 @@ type AuditConfig struct {
 	DatabaseFile   string
 	S3Buckets      []AuditBucket
 	BackendKind    string
+	DeleteDeadline time.Duration
 	BackupWorkDir  string
 	TelegramBotID  int64
 	TelegramChatID int64
@@ -35,13 +42,10 @@ func ReadAuditConfig(file string) (*AuditConfig, error) {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
 	var value struct {
-		DatabaseFile string `json:"db_file"`
-		BotKind      string `json:"bot_kind"`
-		BotConfig    struct {
-			ChatID int64  `json:"chatid"`
-			Token  string `json:"token"`
-		} `json:"bot_config"`
-		S3 struct {
+		DatabaseFile string          `json:"db_file"`
+		BotKind      string          `json:"bot_kind"`
+		BotConfig    json.RawMessage `json:"bot_config"`
+		S3           struct {
 			Buckets []struct {
 				Name string `json:"name"`
 				ACL  string `json:"acl"`
@@ -72,16 +76,51 @@ func ReadAuditConfig(file string) (*AuditConfig, error) {
 	for _, bucket := range value.S3.Buckets {
 		buckets = append(buckets, AuditBucket{Name: bucket.Name, ACL: bucket.ACL})
 	}
-	botID := int64(0)
-	if prefix, _, found := strings.Cut(value.BotConfig.Token, ":"); found {
-		botID, _ = strconv.ParseInt(prefix, 10, 64)
-	}
+	botID, chatID := parseTelegramAuditIdentity(value.BotConfig)
+	deleteDeadline := resolveAuditConfigDeleteDeadline(value.BotKind, value.BotConfig)
 	return &AuditConfig{
 		DatabaseFile:   value.DatabaseFile,
 		S3Buckets:      buckets,
 		BackendKind:    value.BotKind,
+		DeleteDeadline: deleteDeadline,
 		BackupWorkDir:  workDir,
 		TelegramBotID:  botID,
-		TelegramChatID: value.BotConfig.ChatID,
+		TelegramChatID: chatID,
 	}, nil
+}
+
+func parseTelegramAuditIdentity(raw json.RawMessage) (int64, int64) {
+	if len(raw) == 0 {
+		return 0, 0
+	}
+	var tgConfig struct {
+		ChatID int64  `json:"chatid"`
+		Token  string `json:"token"`
+	}
+	if err := json.Unmarshal(raw, &tgConfig); err != nil {
+		return 0, 0
+	}
+	var botID int64
+	if prefix, _, found := strings.Cut(tgConfig.Token, ":"); found {
+		botID, _ = strconv.ParseInt(prefix, 10, 64)
+	}
+	return botID, tgConfig.ChatID
+}
+
+func resolveAuditConfigDeleteDeadline(botKind string, rawBotConfig json.RawMessage) time.Duration {
+	kind := botKind
+	if kind == "" {
+		kind = "telegram"
+	}
+	var decoded any
+	if len(rawBotConfig) > 0 {
+		if err := json.Unmarshal(rawBotConfig, &decoded); err != nil {
+			return 0
+		}
+	}
+	backend, err := blockio.Create(kind, decoded)
+	if err != nil {
+		return 0
+	}
+	return blockio.ResolveDeletePolicy(backend).Deadline
 }

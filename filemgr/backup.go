@@ -1064,7 +1064,10 @@ func (d *defaultFileManager) deleteUnpersistedBackupPart(
 	if err := d.persistBackupCompensationRecord(ctx, staged); err == nil {
 		return nil
 	}
-	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteTimeout)
+	deleteCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		d.blockDeletePolicy().Timeout,
+	)
 	defer cancel()
 	if err := d.bkio.DeleteBlocks(deleteCtx, []string{staged.deleteRef}); err != nil {
 		return fmt.Errorf(
