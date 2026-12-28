@@ -17,18 +17,35 @@ import (
 	"github.com/google/uuid"
 )
 
+const defaultBlockSize int64 = 4 * 1024
+
 var (
 	errInvalidBlockValue          = errors.New("invalid in-memory block value")
 	errEmptyMemoryDeleteReference = errors.New("empty in-memory delete reference")
+	errInvalidBlockSize           = errors.New("memory block_size must not be negative")
+
+	memDeletePolicy = blockio.DeletePolicy{
+		Deadline:  0,
+		BatchSize: blockio.DefaultDeleteBatchSize,
+		Timeout:   blockio.DefaultDeleteTimeout,
+	}
 )
 
 type memBlockIO struct {
-	bksize int64
-	m      sync.Map
+	bksize       int64
+	deletePolicy blockio.DeletePolicy
+	m            sync.Map
 }
 
 func (m *memBlockIO) MaxFileSize() int64 {
 	return m.bksize
+}
+
+func (m *memBlockIO) DeletePolicy() blockio.DeletePolicy {
+	if m.deletePolicy == (blockio.DeletePolicy{}) {
+		return memDeletePolicy
+	}
+	return m.deletePolicy
 }
 
 func (m *memBlockIO) Upload(_ context.Context, r io.Reader) (*blockio.UploadResult, error) {
@@ -71,10 +88,16 @@ func (m *memBlockIO) DeleteBlocks(_ context.Context, deleteRefs []string) error 
 }
 
 func New(bksize int64) (blockio.IBlockIO, error) {
-	if bksize == 0 {
-		bksize = 4 * 1024
+	if bksize < 0 {
+		return nil, errInvalidBlockSize
 	}
-	return &memBlockIO{bksize: bksize}, nil
+	if bksize == 0 {
+		bksize = defaultBlockSize
+	}
+	return &memBlockIO{
+		bksize:       bksize,
+		deletePolicy: memDeletePolicy,
+	}, nil
 }
 
 func create(args any) (blockio.IBlockIO, error) {

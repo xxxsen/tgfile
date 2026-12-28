@@ -29,6 +29,7 @@ const (
 	defaultRetryCount          = 3
 	defaultRetryDelay          = 100 * time.Millisecond
 	defaultUploadMinInterval   = time.Second
+	defaultDeleteDeadline      = 47 * time.Hour
 	maxDeleteReferenceSize     = 1024
 	maxDeleteBatchSize         = 100
 )
@@ -36,12 +37,21 @@ const (
 var (
 	ErrRangeUnsupported     = errors.New("download response does not support range")
 	ErrUnexpectedHTTPStatus = errors.New("unexpected HTTP status")
+	errChatIDZero           = errors.New("bot_config.chatid must not be zero")
+	errTokenEmpty           = errors.New("bot_config.token must not be empty")
+	errNotInitialized       = errors.New("telegram backend is not initialized")
 	errUploadInterval       = errors.New("upload interval is below the minimum")
 	errUploadDeleteRef      = errors.New("upload response lacks a deletable document reference")
 	errDeleteBatchTooLarge  = errors.New("delete batch exceeds the Telegram limit")
 	errDeleteRefSize        = errors.New("invalid Telegram delete reference size")
 	errDeleteRefTrailing    = errors.New("invalid trailing Telegram delete reference data")
 	errDeleteRefIdentity    = errors.New("invalid Telegram delete reference identity")
+
+	telegramDeletePolicy = blockio.DeletePolicy{
+		Deadline:  defaultDeleteDeadline,
+		BatchSize: maxDeleteBatchSize,
+		Timeout:   blockio.DefaultDeleteTimeout,
+	}
 
 	defaultHTTPClient = &http.Client{
 		Transport: &http.Transport{
@@ -62,9 +72,11 @@ type tgBlockIO struct {
 	chatid            int64
 	token             string
 	endpoint          string
+	initMu            sync.Mutex
 	bot               *tgbotapi.BotAPI
 	client            *http.Client
 	linkCache         *lru.LRU[string, string]
+	deletePolicy      blockio.DeletePolicy
 	uploadMu          sync.Mutex
 	lastUploadStart   time.Time
 	uploadMinInterval time.Duration
@@ -76,32 +88,68 @@ func New(chatid int64, token string, uploadMinInterval time.Duration) (blockio.I
 	return newWithEndpoint(chatid, token, tgbotapi.APIEndpoint, defaultHTTPClient, uploadMinInterval)
 }
 
-func newWithEndpoint(
+func newUninit(
 	chatid int64,
 	token, endpoint string,
 	client *http.Client,
 	uploadMinInterval time.Duration,
-) (blockio.IBlockIO, error) {
+) (*tgBlockIO, error) {
+	if chatid == 0 {
+		return nil, errChatIDZero
+	}
+	if strings.TrimSpace(token) == "" {
+		return nil, errTokenEmpty
+	}
 	if uploadMinInterval == 0 {
 		uploadMinInterval = defaultUploadMinInterval
 	}
 	if uploadMinInterval < defaultUploadMinInterval {
 		return nil, fmt.Errorf("%w: minimum %s", errUploadInterval, defaultUploadMinInterval)
 	}
-	cache := lru.NewLRU[string, string](defaultMaxFileLinkToCache, nil, defaultMaxFileLinkCacheTTL)
-	bot, err := tgbotapi.NewBotAPIWithClient(token, endpoint, client)
-	if err != nil {
-		return nil, &operationError{operation: "initialization", cause: err}
-	}
 	return &tgBlockIO{
 		chatid:            chatid,
 		token:             token,
 		endpoint:          endpoint,
-		bot:               bot,
 		client:            client,
-		linkCache:         cache,
+		deletePolicy:      telegramDeletePolicy,
 		uploadMinInterval: uploadMinInterval,
 	}, nil
+}
+
+func newWithEndpoint(
+	chatid int64,
+	token, endpoint string,
+	client *http.Client,
+	uploadMinInterval time.Duration,
+) (blockio.IBlockIO, error) {
+	impl, err := newUninit(chatid, token, endpoint, client, uploadMinInterval)
+	if err != nil {
+		return nil, err
+	}
+	if err := impl.Init(context.Background()); err != nil {
+		return nil, err
+	}
+	return impl, nil
+}
+
+func (t *tgBlockIO) Init(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("init Telegram backend: %w", err)
+	}
+	t.initMu.Lock()
+	defer t.initMu.Unlock()
+	if t.bot != nil {
+		return nil
+	}
+	bot, err := tgbotapi.NewBotAPIWithClient(t.token, t.endpoint, t.client)
+	if err != nil {
+		return &operationError{operation: "initialization", cause: err}
+	}
+	t.bot = bot
+	if t.linkCache == nil {
+		t.linkCache = lru.NewLRU[string, string](defaultMaxFileLinkToCache, nil, defaultMaxFileLinkCacheTTL)
+	}
+	return nil
 }
 
 type contextReader struct {
@@ -129,7 +177,17 @@ func (t *tgBlockIO) MaxFileSize() int64 {
 	return defaultMaxFileSize
 }
 
+func (t *tgBlockIO) DeletePolicy() blockio.DeletePolicy {
+	if t.deletePolicy == (blockio.DeletePolicy{}) {
+		return telegramDeletePolicy
+	}
+	return t.deletePolicy
+}
+
 func (t *tgBlockIO) Upload(ctx context.Context, r io.Reader) (*blockio.UploadResult, error) {
+	if t.bot == nil {
+		return nil, errNotInitialized
+	}
 	t.uploadMu.Lock()
 	defer t.uploadMu.Unlock()
 	if err := t.waitForUploadSlot(ctx); err != nil {
@@ -325,6 +383,9 @@ func (t *tgBlockIO) requestDeleteMessages(ctx context.Context, messageIDs []int)
 }
 
 func (t *tgBlockIO) decodeDeleteReference(raw string) (*deleteReference, error) {
+	if t.bot == nil {
+		return nil, errNotInitialized
+	}
 	if raw == "" || len(raw) > maxDeleteReferenceSize {
 		return nil, errDeleteRefSize
 	}
@@ -390,8 +451,13 @@ func handleDownloadResponse(response *http.Response, pos int64) (io.ReadCloser, 
 }
 
 func (t *tgBlockIO) cacheGetDownloadLink(ctx context.Context, filekey string) (string, error) {
-	if lnk, ok := t.linkCache.Get(filekey); ok {
-		return lnk, nil
+	if t.linkCache != nil {
+		if lnk, ok := t.linkCache.Get(filekey); ok {
+			return lnk, nil
+		}
+	}
+	if t.bot == nil {
+		return "", errNotInitialized
 	}
 
 	var lastError error
@@ -466,7 +532,7 @@ func create(args any) (blockio.IBlockIO, error) {
 		return nil, fmt.Errorf("decode Telegram config: %w", err)
 	}
 	interval := time.Duration(c.UploadMinIntervalMS) * time.Millisecond
-	return New(c.Chatid, c.Token, interval)
+	return newUninit(c.Chatid, c.Token, tgbotapi.APIEndpoint, defaultHTTPClient, interval)
 }
 
 func init() {

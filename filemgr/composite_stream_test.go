@@ -58,6 +58,44 @@ func TestCompositeStreamReadsAndSeeksAcrossSourceAndBlockBoundaries(t *testing.T
 	require.ErrorIs(t, err, ErrFileNotOpen)
 }
 
+func TestCompositeStreamReadsAndSeeksAfterBlockSizeChange(t *testing.T) {
+	managerInterface, block, databaseClient := newCreateFileTestManager(t, 4)
+	manager := managerInterface.(*defaultFileManager)
+	contents := [][]byte{
+		[]byte("abcdefghijklmno"),
+		[]byte("pqrstuvwxyz0123"),
+		[]byte("456789"),
+	}
+	sourceIDs := make([]uint64, 0, len(contents))
+	var expected []byte
+	for _, content := range contents {
+		fileID, err := manager.CreateFile(t.Context(), int64(len(content)), bytes.NewReader(content))
+		require.NoError(t, err)
+		sourceIDs = append(sourceIDs, fileID)
+		expected = append(expected, content...)
+	}
+	const finalFileID uint64 = 9_000_003
+	insertCompositeForTest(t, databaseClient, finalFileID, sourceIDs, contents)
+
+	block.maxSize = 16
+	reader, err := manager.OpenFile(t.Context(), finalFileID)
+	require.NoError(t, err)
+	defer reader.Close()
+
+	actual, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Equal(t, expected, actual)
+
+	for offset := int64(0); offset <= int64(len(expected)); offset++ {
+		pos, err := reader.Seek(offset, io.SeekStart)
+		require.NoError(t, err)
+		require.Equal(t, offset, pos)
+		tail, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		require.Equal(t, expected[offset:], tail)
+	}
+}
+
 func TestCompositeStreamRejectsCorruptManifest(t *testing.T) {
 	tests := []struct {
 		name   string

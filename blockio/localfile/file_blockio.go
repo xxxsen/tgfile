@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"strings"
 	"time"
 
 	"github.com/xxxsen/common/utils"
@@ -16,15 +17,49 @@ import (
 	"github.com/google/uuid"
 )
 
-var errInvalidDeleteReference = errors.New("invalid local file delete reference")
+const defaultMaxFileSize int64 = 20 * 1024 * 1024
+
+var (
+	errInvalidDeleteReference = errors.New("invalid local file delete reference")
+	errEmptyDirectory         = errors.New("localfile dir must not be empty")
+	errInvalidBlockSize       = errors.New("localfile block_size must not be negative")
+
+	localFileDeletePolicy = blockio.DeletePolicy{
+		Deadline:  0,
+		BatchSize: blockio.DefaultDeleteBatchSize,
+		Timeout:   blockio.DefaultDeleteTimeout,
+	}
+)
 
 type localFileBlockIO struct {
-	baseDir string
-	blksize int64
+	baseDir      string
+	blksize      int64
+	deletePolicy blockio.DeletePolicy
 }
 
 func (f *localFileBlockIO) MaxFileSize() int64 {
 	return f.blksize
+}
+
+func (f *localFileBlockIO) DeletePolicy() blockio.DeletePolicy {
+	if f.deletePolicy == (blockio.DeletePolicy{}) {
+		return localFileDeletePolicy
+	}
+	return f.deletePolicy
+}
+
+func (f *localFileBlockIO) LocalDataDirs() []string {
+	if f.baseDir == "" {
+		return nil
+	}
+	return []string{f.baseDir}
+}
+
+func (f *localFileBlockIO) Init(_ context.Context) error {
+	if err := os.MkdirAll(f.baseDir, 0o755); err != nil {
+		return fmt.Errorf("create block directory: %w", err)
+	}
+	return nil
 }
 
 func (f *localFileBlockIO) Upload(_ context.Context, r io.Reader) (*blockio.UploadResult, error) {
@@ -71,11 +106,33 @@ func (f *localFileBlockIO) DeleteBlocks(_ context.Context, deleteRefs []string) 
 	return nil
 }
 
-func New(dir string, blksize int64) (blockio.IBlockIO, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, fmt.Errorf("create block directory: %w", err)
+func newUninit(dir string, blksize int64) (*localFileBlockIO, error) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return nil, errEmptyDirectory
 	}
-	return &localFileBlockIO{baseDir: dir, blksize: blksize}, nil
+	if blksize < 0 {
+		return nil, errInvalidBlockSize
+	}
+	if blksize == 0 {
+		blksize = defaultMaxFileSize
+	}
+	return &localFileBlockIO{
+		baseDir:      dir,
+		blksize:      blksize,
+		deletePolicy: localFileDeletePolicy,
+	}, nil
+}
+
+func New(dir string, blksize int64) (blockio.IBlockIO, error) {
+	impl, err := newUninit(dir, blksize)
+	if err != nil {
+		return nil, err
+	}
+	if err := impl.Init(context.Background()); err != nil {
+		return nil, err
+	}
+	return impl, nil
 }
 
 func create(args any) (blockio.IBlockIO, error) {
@@ -83,7 +140,11 @@ func create(args any) (blockio.IBlockIO, error) {
 	if err := utils.ConvStructJson(args, c); err != nil {
 		return nil, fmt.Errorf("decode localfile config: %w", err)
 	}
-	return New(c.Dir, c.BlockSize)
+	dir := strings.TrimSpace(c.Dir)
+	if dir == "" {
+		dir = strings.TrimSpace(c.StorageDir)
+	}
+	return newUninit(dir, c.BlockSize)
 }
 
 func init() {

@@ -20,6 +20,7 @@ type compositeSegment struct {
 	index        int
 	sourceFileID uint64
 	size         int64
+	partCount    int32
 	start        int64
 }
 
@@ -60,7 +61,7 @@ func (d *defaultFileManager) loadCompositeManifest(
 	fileSize int64,
 ) ([]compositeSegment, error) {
 	const query = `SELECT segment_index, source_file_id, segment_size,
-f.file_size, f.file_state, f.file_layout_version
+f.file_size, f.file_part_count, f.file_state, f.file_layout_version
 FROM tg_s3_file_segment_tab s
 LEFT JOIN tg_file_tab f ON f.file_id = s.source_file_id
 WHERE s.file_id = ?
@@ -77,18 +78,20 @@ ORDER BY segment_index`
 	var total int64
 	for rows.Next() {
 		var (
-			index        int
-			sourceFileID uint64
-			segmentSize  int64
-			sourceSize   sql.NullInt64
-			sourceState  sql.NullInt64
-			sourceLayout sql.NullInt64
+			index           int
+			sourceFileID    uint64
+			segmentSize     int64
+			sourceSize      sql.NullInt64
+			sourcePartCount sql.NullInt32
+			sourceState     sql.NullInt64
+			sourceLayout    sql.NullInt64
 		)
 		if err := rows.Scan(
 			&index,
 			&sourceFileID,
 			&segmentSize,
 			&sourceSize,
+			&sourcePartCount,
 			&sourceState,
 			&sourceLayout,
 		); err != nil {
@@ -100,6 +103,7 @@ ORDER BY segment_index`
 			sourceFileID,
 			segmentSize,
 			sourceSize,
+			sourcePartCount,
 			sourceState,
 			sourceLayout,
 			total,
@@ -111,6 +115,7 @@ ORDER BY segment_index`
 			index:        index,
 			sourceFileID: sourceFileID,
 			size:         segmentSize,
+			partCount:    sourcePartCount.Int32,
 			start:        total,
 		})
 		total += segmentSize
@@ -131,14 +136,24 @@ func validateCompositeSegment(
 	index, expectedIndex int,
 	sourceFileID uint64,
 	segmentSize int64,
-	sourceSize, sourceState, sourceLayout sql.NullInt64,
+	sourceSize sql.NullInt64,
+	sourcePartCount sql.NullInt32,
+	sourceState, sourceLayout sql.NullInt64,
 	total, fileSize int64,
 ) error {
 	if index != expectedIndex {
 		return fmt.Errorf("%w: segment index=%d expected=%d", ErrInvalidComposite, index, expectedIndex)
 	}
-	if !sourceSize.Valid || !sourceState.Valid || !sourceLayout.Valid {
+	if !sourceSize.Valid || !sourcePartCount.Valid || !sourceState.Valid || !sourceLayout.Valid {
 		return fmt.Errorf("%w: source file %d does not exist", ErrInvalidComposite, sourceFileID)
+	}
+	if sourcePartCount.Int32 < 0 || int64(sourcePartCount.Int32) > maxFilePartCount {
+		return fmt.Errorf(
+			"%w: source file %d part count=%d",
+			ErrInvalidComposite,
+			sourceFileID,
+			sourcePartCount.Int32,
+		)
 	}
 	if sourceState.Int64 != constant.FileStateReady {
 		return fmt.Errorf("%w: source file %d is not ready", ErrInvalidComposite, sourceFileID)
@@ -199,33 +214,18 @@ func (f *compositeFileStream) readSegment(index int, buffer []byte) (int, error)
 		return count, fmt.Errorf("read composite source %d: %w", segment.sourceFileID, readErr)
 	}
 	if count == 0 && f.offset < segment.start+segment.size {
-		if err := f.advancePhysicalBoundary(segment); err != nil {
-			return 0, err
-		}
-		return 0, nil
+		return 0, fmt.Errorf(
+			"%w: source file %d ended at %d of %d",
+			io.ErrUnexpectedEOF,
+			segment.sourceFileID,
+			f.offset-segment.start,
+			segment.size,
+		)
 	}
 	if f.offset == segment.start+segment.size {
 		return count, f.closeCurrent()
 	}
 	return count, nil
-}
-
-func (f *compositeFileStream) advancePhysicalBoundary(segment compositeSegment) error {
-	sourceOffset := f.offset - segment.start
-	blockSize := f.manager.bkio.MaxFileSize()
-	if blockSize <= 0 || sourceOffset <= 0 || sourceOffset%blockSize != 0 {
-		return fmt.Errorf(
-			"%w: source file %d ended at %d of %d",
-			io.ErrUnexpectedEOF,
-			segment.sourceFileID,
-			sourceOffset,
-			segment.size,
-		)
-	}
-	if _, err := f.current.Seek(sourceOffset, io.SeekStart); err != nil {
-		return fmt.Errorf("advance composite source %d: %w", segment.sourceFileID, err)
-	}
-	return nil
 }
 
 func (f *compositeFileStream) segmentAt(offset int64) int {
@@ -250,6 +250,7 @@ func (f *compositeFileStream) openSegment(index int, segment compositeSegment) e
 		f.manager.bkio,
 		segment.sourceFileID,
 		segment.size,
+		segment.partCount,
 	)(f.ctx)
 	if err != nil {
 		return fmt.Errorf("open composite source %d: %w", segment.sourceFileID, err)

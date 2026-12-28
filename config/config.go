@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -18,6 +19,10 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/xxxsen/tgfile/authz"
+	"github.com/xxxsen/tgfile/blockio"
+
+	// Ensure built-in BlockIO specs are registered for offline config validation.
+	_ "github.com/xxxsen/tgfile/blockio/register"
 )
 
 type BotConfig struct { // 默认的配置
@@ -211,27 +216,25 @@ var (
 )
 
 const (
-	defaultTelegramUploadIntervalMS int64 = 1000
-	maxFilePartCount                int64 = 100_000
-	telegramBlockSize               int64 = 20 * 1024 * 1024
-	defaultWebDAVMaxUploadSize      int64 = 5 * 1024 * 1024 * 1024
-	defaultWebDAVMutationEntries          = 100_000
-	defaultWebDAVSyncPageSize             = 1_000
-	defaultBackupMaxArchiveBytes    int64 = 100 * 1024 * 1024 * 1024
-	defaultBackupMaxExpandedBytes   int64 = 1024 * 1024 * 1024 * 1024
-	defaultBackupMaxMappingCount          = 100_000
-	defaultBackupMaxFileCount             = 100_000
-	defaultBackupMaxPartCount             = 1_000_000
-	defaultBackupMaxPathBytes             = 1024
-	defaultArtifactRetentionHours         = 24
-	defaultBackupJobRetentionDays         = 30
-	defaultAdminSessionIdleMinutes        = 30
-	defaultAdminSessionMaxHours           = 12
-	defaultAdminMaxUploadSize       int64 = 5 * 1024 * 1024 * 1024
-	maxExternalOrigins                    = 32
-	maxAdminUploadSize              int64 = 10 * 1024 * 1024 * 1024 * 1024
-	maxBackupArchiveBytes           int64 = 10 * 1024 * 1024 * 1024 * 1024
-	maxBackupExpandedBytes          int64 = 100 * 1024 * 1024 * 1024 * 1024
+	maxFilePartCount               int64 = 100_000
+	defaultWebDAVMaxUploadSize     int64 = 5 * 1024 * 1024 * 1024
+	defaultWebDAVMutationEntries         = 100_000
+	defaultWebDAVSyncPageSize            = 1_000
+	defaultBackupMaxArchiveBytes   int64 = 100 * 1024 * 1024 * 1024
+	defaultBackupMaxExpandedBytes  int64 = 1024 * 1024 * 1024 * 1024
+	defaultBackupMaxMappingCount         = 100_000
+	defaultBackupMaxFileCount            = 100_000
+	defaultBackupMaxPartCount            = 1_000_000
+	defaultBackupMaxPathBytes            = 1024
+	defaultArtifactRetentionHours        = 24
+	defaultBackupJobRetentionDays        = 30
+	defaultAdminSessionIdleMinutes       = 30
+	defaultAdminSessionMaxHours          = 12
+	defaultAdminMaxUploadSize      int64 = 5 * 1024 * 1024 * 1024
+	maxExternalOrigins                   = 32
+	maxAdminUploadSize             int64 = 10 * 1024 * 1024 * 1024 * 1024
+	maxBackupArchiveBytes          int64 = 10 * 1024 * 1024 * 1024 * 1024
+	maxBackupExpandedBytes         int64 = 100 * 1024 * 1024 * 1024 * 1024
 )
 
 func (c *Config) Validate() error {
@@ -260,10 +263,11 @@ func (c *Config) Validate() error {
 	if err := c.validateAdmin(authorizer); err != nil {
 		return err
 	}
-	if err := c.validateBlockIO(); err != nil {
+	backend, err := c.validateBlockIO()
+	if err != nil {
 		return err
 	}
-	return c.validateIOCachePathConflicts()
+	return c.validateIOCachePathConflicts(blockio.ResolveLocalDataDirs(backend))
 }
 
 func (c *Config) validateUsers() (*authz.Authorizer, error) {
@@ -356,7 +360,7 @@ func (c *Config) validateIOCache() error {
 	return nil
 }
 
-func (c *Config) validateIOCachePathConflicts() error {
+func (c *Config) validateIOCachePathConflicts(backendDirs []string) error {
 	if !c.IOCache.EnableL2Cache {
 		return nil
 	}
@@ -372,22 +376,7 @@ func (c *Config) validateIOCachePathConflicts() error {
 		{name: "backup.work_dir", path: c.Backup.WorkDir},
 		{name: "webdav.upload_temp_dir", path: c.Webdav.UploadTempDir},
 	}
-	if c.BotKind == "localfile" {
-		var localConfig struct {
-			Dir        string `json:"dir"`
-			StorageDir string `json:"storage_dir"`
-		}
-		raw, err := json.Marshal(c.BotInfo)
-		if err != nil {
-			return fmt.Errorf("%w: encode localfile configuration: %w", errInvalidConfig, err)
-		}
-		if err := json.Unmarshal(raw, &localConfig); err != nil {
-			return fmt.Errorf("%w: decode localfile configuration: %w", errInvalidConfig, err)
-		}
-		backendDir := localConfig.Dir
-		if backendDir == "" {
-			backendDir = localConfig.StorageDir
-		}
+	for _, backendDir := range backendDirs {
 		paths = append(paths, struct {
 			name string
 			path string
@@ -501,13 +490,6 @@ func (c *Config) validateAdminUploadSize() error {
 	if c.Admin.MaxUploadSize < 1 || c.Admin.MaxUploadSize > maxAdminUploadSize {
 		return fmt.Errorf(
 			"%w: admin.max_upload_size is outside the supported range",
-			errInvalidConfig,
-		)
-	}
-	if c.BotKind == "telegram" &&
-		c.Admin.MaxUploadSize > maxFilePartCount*telegramBlockSize {
-		return fmt.Errorf(
-			"%w: admin.max_upload_size exceeds Telegram storage limit",
 			errInvalidConfig,
 		)
 	}
@@ -784,13 +766,6 @@ func (c *Config) validateWebDAVPathAndUpload() error {
 	if c.Webdav.MaxUploadSize < 0 {
 		return fmt.Errorf("%w: webdav.max_upload_size must be positive", errInvalidConfig)
 	}
-	if c.BotKind == "telegram" &&
-		c.Webdav.MaxUploadSize > maxFilePartCount*telegramBlockSize {
-		return fmt.Errorf(
-			"%w: webdav.max_upload_size exceeds Telegram storage limit",
-			errInvalidConfig,
-		)
-	}
 	if strings.TrimSpace(c.Webdav.UploadTempDir) == "" {
 		c.Webdav.UploadTempDir = filepath.Join(filepath.Dir(c.DBFile), "webdav-upload")
 	}
@@ -855,36 +830,55 @@ func (c *Config) validateS3() error {
 	return nil
 }
 
-func (c *Config) validateBlockIO() error {
-	if c.BotKind != "telegram" {
-		return nil
-	}
-	raw, err := json.Marshal(c.BotInfo)
+func (c *Config) validateBlockIO() (blockio.IBlockIO, error) {
+	backend, err := blockio.Create(c.BotKind, c.BotInfo)
 	if err != nil {
-		return fmt.Errorf("%w: encode bot_config: %w", errInvalidConfig, err)
-	}
-	var bot BotConfig
-	if err := json.Unmarshal(raw, &bot); err != nil {
-		return fmt.Errorf("%w: decode Telegram bot_config: %w", errInvalidConfig, err)
-	}
-	if bot.Chatid == 0 {
-		return fmt.Errorf("%w: bot_config.chatid must not be zero", errInvalidConfig)
-	}
-	if strings.TrimSpace(bot.Token) == "" {
-		return fmt.Errorf("%w: bot_config.token must not be empty", errInvalidConfig)
-	}
-	if bot.UploadMinIntervalMS == 0 {
-		bot.UploadMinIntervalMS = defaultTelegramUploadIntervalMS
-	}
-	if bot.UploadMinIntervalMS < defaultTelegramUploadIntervalMS {
-		return fmt.Errorf(
-			"%w: bot_config.upload_min_interval_ms must be at least %d",
+		return nil, fmt.Errorf(
+			"%w: bot_kind %q: %w",
 			errInvalidConfig,
-			defaultTelegramUploadIntervalMS,
+			c.BotKind,
+			err,
 		)
 	}
-	if c.S3.MaxObjectSize > maxFilePartCount*telegramBlockSize {
-		return fmt.Errorf("%w: s3.max_object_size exceeds Telegram storage limit", errInvalidConfig)
+	blockSize := backend.MaxFileSize()
+	if blockSize <= 0 {
+		return nil, fmt.Errorf(
+			"%w: bot_kind %q has non-positive block size",
+			errInvalidConfig,
+			c.BotKind,
+		)
 	}
-	return nil
+	maxStorageSize := maxObjectSizeForBlockSize(blockSize)
+	if c.S3.MaxObjectSize > maxStorageSize {
+		return nil, fmt.Errorf(
+			"%w: s3.max_object_size exceeds %s storage limit",
+			errInvalidConfig,
+			c.BotKind,
+		)
+	}
+	if c.Webdav.Enable && c.Webdav.MaxUploadSize > maxStorageSize {
+		return nil, fmt.Errorf(
+			"%w: webdav.max_upload_size exceeds %s storage limit",
+			errInvalidConfig,
+			c.BotKind,
+		)
+	}
+	if c.Admin.Enable && c.Admin.MaxUploadSize > maxStorageSize {
+		return nil, fmt.Errorf(
+			"%w: admin.max_upload_size exceeds %s storage limit",
+			errInvalidConfig,
+			c.BotKind,
+		)
+	}
+	return backend, nil
+}
+
+func maxObjectSizeForBlockSize(blockSize int64) int64 {
+	if blockSize <= 0 {
+		return 0
+	}
+	if blockSize > math.MaxInt64/maxFilePartCount {
+		return math.MaxInt64
+	}
+	return maxFilePartCount * blockSize
 }

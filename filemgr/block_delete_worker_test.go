@@ -16,7 +16,8 @@ import (
 )
 
 type deleteTestBlockIO struct {
-	delete func([]string) error
+	delete       func(context.Context, []string) error
+	deletePolicy blockio.DeletePolicy
 }
 
 func (b *deleteTestBlockIO) Name() string {
@@ -25,6 +26,10 @@ func (b *deleteTestBlockIO) Name() string {
 
 func (b *deleteTestBlockIO) MaxFileSize() int64 {
 	return 1024
+}
+
+func (b *deleteTestBlockIO) DeletePolicy() blockio.DeletePolicy {
+	return b.deletePolicy
 }
 
 func (b *deleteTestBlockIO) Upload(_ context.Context, _ io.Reader) (*blockio.UploadResult, error) {
@@ -39,8 +44,8 @@ func (b *deleteTestBlockIO) Download(
 	return nil, errors.New("download is not used")
 }
 
-func (b *deleteTestBlockIO) DeleteBlocks(_ context.Context, refs []string) error {
-	return b.delete(refs)
+func (b *deleteTestBlockIO) DeleteBlocks(ctx context.Context, refs []string) error {
+	return b.delete(ctx, refs)
 }
 
 type testDeleteFailure struct {
@@ -136,7 +141,7 @@ FROM tg_file_part_delete_state_tab WHERE file_id = ? AND file_part_id = ?`,
 
 func TestDeleteWorkerHonorsRetryAfter(t *testing.T) {
 	block := &deleteTestBlockIO{
-		delete: func([]string) error {
+		delete: func(context.Context, []string) error {
 			return &testDeleteFailure{status: 429, retryAfter: 10 * time.Second}
 		},
 	}
@@ -154,7 +159,7 @@ func TestDeleteWorkerHonorsRetryAfter(t *testing.T) {
 
 func TestDeleteWorkerSplitsPermanentBatchFailure(t *testing.T) {
 	block := &deleteTestBlockIO{}
-	block.delete = func(refs []string) error {
+	block.delete = func(_ context.Context, refs []string) error {
 		if len(refs) > 1 || refs[0] == "bad" {
 			return &testDeleteFailure{status: 400}
 		}
@@ -175,9 +180,11 @@ func TestDeleteWorkerSplitsPermanentBatchFailure(t *testing.T) {
 }
 
 func TestDeleteWorkerRestoresLeaseAndExpiresOldWork(t *testing.T) {
+	const testDeadline = 47 * time.Hour
 	deleteCalls := 0
 	block := &deleteTestBlockIO{
-		delete: func([]string) error {
+		deletePolicy: blockio.DeletePolicy{Deadline: testDeadline},
+		delete: func(context.Context, []string) error {
 			deleteCalls++
 			return nil
 		},
@@ -204,8 +211,10 @@ func TestDeleteWorkerRestoresLeaseAndExpiresOldWork(t *testing.T) {
 }
 
 func TestDeleteWorkerAppliesRetryDeadlinePerPart(t *testing.T) {
+	const testDeadline = 47 * time.Hour
 	block := &deleteTestBlockIO{
-		delete: func([]string) error {
+		deletePolicy: blockio.DeletePolicy{Deadline: testDeadline},
+		delete: func(context.Context, []string) error {
 			return &testDeleteFailure{status: 429, retryAfter: 10 * time.Second}
 		},
 	}
@@ -218,7 +227,7 @@ func TestDeleteWorkerAppliesRetryDeadlinePerPart(t *testing.T) {
 		0,
 		"near-deadline",
 		"deleting",
-		now.Add(-deleteDeadline+5*time.Second).UnixMilli(),
+		now.Add(-testDeadline+5*time.Second).UnixMilli(),
 		now.Add(deleteLease).UnixMilli(),
 	)
 	insertDeleteWork(
@@ -237,7 +246,7 @@ func TestDeleteWorkerAppliesRetryDeadlinePerPart(t *testing.T) {
 			fileID:       4,
 			partID:       0,
 			deleteRef:    "near-deadline",
-			uploadedAt:   now.Add(-deleteDeadline + 5*time.Second).UnixMilli(),
+			uploadedAt:   now.Add(-testDeadline + 5*time.Second).UnixMilli(),
 			attemptCount: 1,
 		},
 		{
@@ -258,4 +267,81 @@ func TestDeleteWorkerAppliesRetryDeadlinePerPart(t *testing.T) {
 	require.Equal(t, "pending", state)
 	require.Equal(t, "rate_limited", code)
 	require.Equal(t, now.Add(10*time.Second).UnixMilli(), nextAttempt)
+}
+
+func TestDeleteWorkerDoesNotExpireWhenBackendHasNoDeadline(t *testing.T) {
+	var deletedRefs []string
+	block := &deleteTestBlockIO{
+		deletePolicy: blockio.DeletePolicy{Deadline: 0},
+		delete: func(_ context.Context, refs []string) error {
+			deletedRefs = append(deletedRefs, refs...)
+			return nil
+		},
+	}
+	manager, databaseClient := newDeleteWorkerTestManager(t, block)
+	now := time.Now()
+	oldUploadedAt := now.Add(-30 * 24 * time.Hour).UnixMilli()
+	insertDeleteWork(
+		t,
+		databaseClient,
+		5,
+		0,
+		"old-ref",
+		"deleting",
+		oldUploadedAt,
+		now.Add(-time.Minute).UnixMilli(),
+	)
+
+	require.NoError(t, manager.processBlockDeleteBatch(t.Context()))
+
+	require.Equal(t, []string{"old-ref"}, deletedRefs)
+	state, code, _ := readDeleteState(t, databaseClient, 5, 0)
+	require.Equal(t, "deleted", state)
+	require.Empty(t, code)
+
+	block.delete = func(context.Context, []string) error {
+		return &testDeleteFailure{status: 429, retryAfter: 10 * time.Second}
+	}
+	insertDeleteWork(t, databaseClient, 5, 1, "old-retry-ref", "pending", oldUploadedAt, 0)
+	require.NoError(t, manager.processBlockDeleteBatch(t.Context()))
+
+	state, code, nextAttempt := readDeleteState(t, databaseClient, 5, 1)
+	require.Equal(t, "pending", state)
+	require.Equal(t, "rate_limited", code)
+	require.GreaterOrEqual(t, nextAttempt, now.Add(9*time.Second).UnixMilli())
+}
+
+func TestDeleteWorkerHonorsCustomBatchSizeAndTimeout(t *testing.T) {
+	var batches [][]string
+	var remainingTimeout time.Duration
+	customTimeout := 90 * time.Second
+	block := &deleteTestBlockIO{
+		deletePolicy: blockio.DeletePolicy{
+			Deadline:  0,
+			BatchSize: 2,
+			Timeout:   customTimeout,
+		},
+		delete: func(ctx context.Context, refs []string) error {
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			remainingTimeout = time.Until(deadline)
+			batches = append(batches, append([]string(nil), refs...))
+			return nil
+		},
+	}
+	manager, databaseClient := newDeleteWorkerTestManager(t, block)
+	now := time.Now()
+	for partID := range 3 {
+		insertDeleteWork(t, databaseClient, 6, partID, "ref", "pending", now.UnixMilli(), 0)
+	}
+
+	require.Equal(t, customTimeout+deleteLeaseBuffer, blockDeleteLease(block.deletePolicy))
+	require.NoError(t, manager.processBlockDeleteBatch(t.Context()))
+	require.Len(t, batches, 1)
+	require.Len(t, batches[0], 2)
+	require.Greater(t, remainingTimeout, 60*time.Second)
+
+	require.NoError(t, manager.processBlockDeleteBatch(t.Context()))
+	require.Len(t, batches, 2)
+	require.Len(t, batches[1], 1)
 }

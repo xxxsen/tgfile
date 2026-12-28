@@ -18,10 +18,17 @@ import (
 const (
 	deleteScanInterval = 5 * time.Second
 	deleteLease        = 60 * time.Second
-	deleteTimeout      = 15 * time.Second
-	deleteDeadline     = 47 * time.Hour
-	deleteBatchSize    = 100
+	deleteTimeout      = blockio.DefaultDeleteTimeout
+	deleteLeaseBuffer  = 15 * time.Second
 )
+
+func (d *defaultFileManager) blockDeletePolicy() blockio.DeletePolicy {
+	return blockio.ResolveDeletePolicy(d.bkio)
+}
+
+func blockDeleteLease(policy blockio.DeletePolicy) time.Duration {
+	return max(deleteLease, policy.Timeout+deleteLeaseBuffer)
+}
 
 type blockDeleteWork struct {
 	fileID       uint64
@@ -68,18 +75,26 @@ func (d *defaultFileManager) claimBlockDeleteWork(
 	ctx context.Context,
 	now time.Time,
 ) ([]blockDeleteWork, error) {
-	claimed := make([]blockDeleteWork, 0, deleteBatchSize)
+	policy := d.blockDeletePolicy()
+	lease := blockDeleteLease(policy)
+	claimed := make([]blockDeleteWork, 0, policy.BatchSize)
 	err := d.dbc.OnTransation(ctx, func(ctx context.Context, tx database.IQueryExecer) error {
 		nowMillis := now.UnixMilli()
 		if err := restoreExpiredDeleteLeases(ctx, tx, d.bkio.Name(), nowMillis); err != nil {
 			return err
 		}
-		candidates, err := queryPendingDeleteCandidates(ctx, tx, d.bkio.Name(), nowMillis)
+		candidates, err := queryPendingDeleteCandidates(
+			ctx,
+			tx,
+			d.bkio.Name(),
+			nowMillis,
+			policy.BatchSize,
+		)
 		if err != nil {
 			return err
 		}
 		for _, work := range candidates {
-			wasClaimed, err := claimDeleteCandidate(ctx, tx, work, now)
+			wasClaimed, err := claimDeleteCandidate(ctx, tx, work, now, policy.Deadline, lease)
 			if err != nil {
 				return err
 			}
@@ -122,6 +137,7 @@ func queryPendingDeleteCandidates(
 	queryer database.IQueryer,
 	backendKind string,
 	nowMillis int64,
+	batchSize int,
 ) ([]blockDeleteWork, error) {
 	rows, err := queryer.QueryContext(
 		ctx,
@@ -131,7 +147,7 @@ WHERE backend_kind = ? AND delete_state = 'pending' AND next_attempt_at <= ?
 ORDER BY uploaded_at, file_id, file_part_id LIMIT ?`,
 		backendKind,
 		nowMillis,
-		deleteBatchSize,
+		batchSize,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("query pending block deletes: %w", err)
@@ -139,7 +155,7 @@ ORDER BY uploaded_at, file_id, file_part_id LIMIT ?`,
 	defer func() {
 		_ = rows.Close()
 	}()
-	candidates := make([]blockDeleteWork, 0, deleteBatchSize)
+	candidates := make([]blockDeleteWork, 0, batchSize)
 	for rows.Next() {
 		var work blockDeleteWork
 		if err := rows.Scan(
@@ -164,6 +180,7 @@ func claimDeleteCandidate(
 	tx database.IQueryExecer,
 	work blockDeleteWork,
 	now time.Time,
+	deadline, lease time.Duration,
 ) (bool, error) {
 	nowMillis := now.UnixMilli()
 	referenced, err := fileHasLiveReference(ctx, tx, work.fileID)
@@ -176,7 +193,7 @@ func claimDeleteCandidate(
 		}
 		return false, nil
 	}
-	if nowMillis >= work.uploadedAt+deleteDeadline.Milliseconds() {
+	if deadline > 0 && nowMillis >= work.uploadedAt+deadline.Milliseconds() {
 		if err := expireBlockDelete(ctx, tx, work, nowMillis); err != nil {
 			return false, err
 		}
@@ -189,7 +206,7 @@ SET delete_state = 'deleting', attempt_count = attempt_count + 1,
     last_attempt_at = ?, lease_until = ?, mtime = ?
 WHERE file_id = ? AND file_part_id = ? AND delete_state = 'pending'`,
 		nowMillis,
-		now.Add(deleteLease).UnixMilli(),
+		now.Add(lease).UnixMilli(),
 		nowMillis,
 		work.fileID,
 		work.partID,
@@ -248,11 +265,12 @@ func (d *defaultFileManager) executeBlockDeleteWork(
 	works []blockDeleteWork,
 	now time.Time,
 ) error {
+	policy := d.blockDeletePolicy()
 	deleteRefs := make([]string, 0, len(works))
 	for _, work := range works {
 		deleteRefs = append(deleteRefs, work.deleteRef)
 	}
-	deleteContext, cancel := context.WithTimeout(ctx, deleteTimeout)
+	deleteContext, cancel := context.WithTimeout(ctx, policy.Timeout)
 	err := d.bkio.DeleteBlocks(deleteContext, deleteRefs)
 	cancel()
 	if err == nil {
@@ -267,34 +285,41 @@ func (d *defaultFileManager) executeBlockDeleteWork(
 		}
 		return nil
 	}
-	state := "failed"
-	nextAttemptAt := int64(0)
 	if retry {
-		next := now.Add(delay)
-		for _, work := range works {
-			workState := "pending"
-			workCode := code
-			workNextAttemptAt := next.UnixMilli()
-			deadline := time.UnixMilli(work.uploadedAt).Add(deleteDeadline)
-			if !next.Before(deadline) {
-				workState = "expired"
-				workCode = "deadline"
-				workNextAttemptAt = 0
-			}
-			if err := d.finishBlockDeleteWork(
-				ctx,
-				[]blockDeleteWork{work},
-				workState,
-				workCode,
-				workNextAttemptAt,
-				now,
-			); err != nil {
-				return err
-			}
-		}
-		return nil
+		return d.scheduleBlockDeleteRetry(ctx, works, code, delay, policy.Deadline, now)
 	}
-	return d.finishBlockDeleteWork(ctx, works, state, code, nextAttemptAt, now)
+	return d.finishBlockDeleteWork(ctx, works, "failed", code, 0, now)
+}
+
+func (d *defaultFileManager) scheduleBlockDeleteRetry(
+	ctx context.Context,
+	works []blockDeleteWork,
+	code string,
+	delay, deleteDeadline time.Duration,
+	now time.Time,
+) error {
+	next := now.Add(delay)
+	for _, work := range works {
+		workState := "pending"
+		workCode := code
+		workNextAttemptAt := next.UnixMilli()
+		if deleteDeadline > 0 && !next.Before(time.UnixMilli(work.uploadedAt).Add(deleteDeadline)) {
+			workState = "expired"
+			workCode = "deadline"
+			workNextAttemptAt = 0
+		}
+		if err := d.finishBlockDeleteWork(
+			ctx,
+			[]blockDeleteWork{work},
+			workState,
+			workCode,
+			workNextAttemptAt,
+			now,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func classifyBlockDeleteError(err error, attempt int) (string, bool, time.Duration) {
@@ -365,7 +390,8 @@ WHERE file_id = ? AND file_part_id = ? AND delete_state = 'deleting'`,
 				return fmt.Errorf("finish block delete work: %w", err)
 			}
 			logutil.GetLogger(ctx).Info(
-				"telegram_message_delete",
+				"block_delete",
+				zap.String("backend_kind", d.bkio.Name()),
 				zap.Uint64("file_id", work.fileID),
 				zap.Int32("part_id", work.partID),
 				zap.String("state", state),

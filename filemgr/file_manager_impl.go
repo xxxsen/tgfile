@@ -134,13 +134,16 @@ func (d *defaultFileManager) CopyFileLink(ctx context.Context, src, dst string, 
 	return d.copyWebDAVLink(ctx, src, dst, isOverwrite)
 }
 
+const maxCachedFilePartLookupCount int32 = 500
+
 func (d *defaultFileManager) lowlevelIOStream(
 	bkio blockio.IBlockIO,
 	fileid uint64,
 	filesize int64,
+	partCount int32,
 ) func(ctx context.Context) (io.ReadSeekCloser, error) {
 	return func(ctx context.Context) (io.ReadSeekCloser, error) {
-		return newFileStream(ctx, bkio, func(ctx context.Context, blkid int32) (string, error) {
+		lookup := func(ctx context.Context, blkid int32) (*entity.FilePartInfoItem, error) {
 			pinfo, ok, err := d.internalGetFilePartInfo(ctx, fileid, blkid)
 			if err != nil {
 				logutil.GetLogger(ctx).Error(
@@ -149,14 +152,46 @@ func (d *defaultFileManager) lowlevelIOStream(
 					zap.Uint64("file_id", fileid),
 					zap.Int32("blkid", blkid),
 				)
-				return "", fmt.Errorf("read file part info failed, err:%w", err)
+				return nil, fmt.Errorf("read file part info failed, err:%w", err)
 			}
 			if !ok {
-				return "", fmt.Errorf("%w: %d", ErrFilePartNotFound, blkid)
+				return nil, fmt.Errorf("%w: %d", ErrFilePartNotFound, blkid)
 			}
-			return pinfo.FileKey, nil
-		}, filesize), nil
+			return pinfo, nil
+		}
+		list := func(ctx context.Context) ([]*entity.FilePartInfoItem, error) {
+			return d.internalListFileParts(ctx, fileid, partCount)
+		}
+		return newFileStream(ctx, bkio, lookup, list, filesize, partCount), nil
 	}
+}
+
+func (d *defaultFileManager) internalListFileParts(
+	ctx context.Context,
+	fileid uint64,
+	partCount int32,
+) ([]*entity.FilePartInfoItem, error) {
+	if partCount > 0 && partCount <= maxCachedFilePartLookupCount {
+		partIDs := make([]int32, partCount)
+		for index := range partCount {
+			partIDs[index] = index
+		}
+		rsp, err := d.filePartDao.GetFilePartInfo(ctx, &entity.GetFilePartInfoRequest{
+			FileId:     fileid,
+			FilePartId: partIDs,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("query file %d parts: %w", fileid, err)
+		}
+		return rsp.List, nil
+	}
+	rsp, err := d.filePartDao.ListFilePart(ctx, &entity.ListFilePartRequest{
+		FileId: fileid,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list file %d parts: %w", fileid, err)
+	}
+	return rsp.List, nil
 }
 
 func (d *defaultFileManager) StatFile(ctx context.Context, fileid uint64) (*entity.FileMeta, error) {
@@ -181,7 +216,7 @@ func (d *defaultFileManager) OpenFile(ctx context.Context, fileid uint64) (io.Re
 	var loader func(context.Context) (io.ReadSeekCloser, error)
 	switch finfo.FileLayoutVersion {
 	case 1:
-		loader = d.lowlevelIOStream(d.bkio, fileid, finfo.FileSize)
+		loader = d.lowlevelIOStream(d.bkio, fileid, finfo.FileSize, finfo.FilePartCount)
 	case 2:
 		loader = d.compositeIOStream(fileid, finfo.FileSize)
 	default:
@@ -260,7 +295,10 @@ func (d *defaultFileManager) CreateFilePart(ctx context.Context, fileid uint64, 
 		DeleteRef:    upload.DeleteRef,
 		UploadedAt:   upload.UploadedAt,
 	}); err != nil {
-		compensationContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteTimeout)
+		compensationContext, cancel := context.WithTimeout(
+			context.WithoutCancel(ctx),
+			d.blockDeletePolicy().Timeout,
+		)
 		deleteErr := d.bkio.DeleteBlocks(compensationContext, []string{upload.DeleteRef})
 		cancel()
 		if deleteErr != nil {

@@ -53,6 +53,21 @@ func (s *slowBlockIO) MaxFileSize() int64 {
 	return s.delegate.MaxFileSize()
 }
 
+func (s *slowBlockIO) DeletePolicy() blockio.DeletePolicy {
+	return blockio.ResolveDeletePolicy(s.delegate)
+}
+
+func (s *slowBlockIO) LocalDataDirs() []string {
+	return blockio.ResolveLocalDataDirs(s.delegate)
+}
+
+func (s *slowBlockIO) Init(ctx context.Context) error {
+	if err := blockio.Init(ctx, s.delegate); err != nil {
+		return fmt.Errorf("init slow mock block io: %w", err)
+	}
+	return nil
+}
+
 func (s *slowBlockIO) Upload(
 	ctx context.Context,
 	reader io.Reader,

@@ -363,6 +363,9 @@ func buildFileManager(
 	}
 	blockStorage, err := blockio.Create(serviceConfig.BotKind, serviceConfig.BotInfo)
 	if err != nil {
+		return nil, nil, fmt.Errorf("create block io failed, kind:%s, err:%w", serviceConfig.BotKind, err)
+	}
+	if err := blockio.Init(ctx, blockStorage); err != nil {
 		return nil, nil, fmt.Errorf("init block io failed, kind:%s, err:%w", serviceConfig.BotKind, err)
 	}
 	blockStorage = blockio.NewRotateIO(blockStorage, serviceConfig.RotateStream)

@@ -100,6 +100,7 @@ type AuditReport struct {
 type AuditOptions struct {
 	S3Buckets      []AuditBucket
 	BackendKind    string
+	DeleteDeadline time.Duration
 	BackupWorkDir  string
 	TelegramBotID  int64
 	TelegramChatID int64
@@ -1175,7 +1176,7 @@ WHERE item.file_kind = 2 AND metadata.entry_id IS NULL`, bucket.Name).Scan(&coun
 		}
 		report.S3MappingWithoutMetadataByBucket[bucket.Name] = count
 	}
-	if err := readBlockDeleteAudit(ctx, database, report, options.BackendKind); err != nil {
+	if err := readBlockDeleteAudit(ctx, database, report, options.BackendKind, options.DeleteDeadline); err != nil {
 		return err
 	}
 	return readPrivateSharingAudit(ctx, database, report, options.S3Buckets)
@@ -1186,6 +1187,7 @@ func readBlockDeleteAudit(
 	database *sql.DB,
 	report *AuditReport,
 	backendKind string,
+	deleteDeadline time.Duration,
 ) error {
 	if err := readBlockDeleteStateCounts(ctx, database, report); err != nil {
 		return err
@@ -1205,14 +1207,11 @@ SELECT COUNT(*) FROM tg_file_part_delete_state_tab
 WHERE delete_state = 'deleting' AND lease_until <= ?`, now).Scan(&report.ExpiredDeleteLeaseCount); err != nil {
 		return fmt.Errorf("count expired block delete leases: %w", err)
 	}
-	if err := database.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM tg_file_part_delete_state_tab
-WHERE delete_state IN ('pending', 'deleting') AND uploaded_at + ? > ?`,
-		(48 * time.Hour).Milliseconds(),
-		now,
-	).Scan(&report.ProcessableDeleteCount); err != nil {
-		return fmt.Errorf("count processable block deletes: %w", err)
+	processable, err := countProcessableBlockDeletes(ctx, database, deleteDeadline, now)
+	if err != nil {
+		return err
 	}
+	report.ProcessableDeleteCount = processable
 	if err := database.QueryRowContext(ctx, `
 SELECT COUNT(*) FROM tg_file_part_delete_state_tab state
 LEFT JOIN tg_file_part_tab part
@@ -1229,6 +1228,32 @@ WHERE backend_kind <> ?`, backendKind).Scan(&report.BlockDeleteBackendMismatch);
 		return fmt.Errorf("count block delete backend mismatches: %w", err)
 	}
 	return nil
+}
+
+func countProcessableBlockDeletes(
+	ctx context.Context,
+	database *sql.DB,
+	deleteDeadline time.Duration,
+	now int64,
+) (int64, error) {
+	var count int64
+	if deleteDeadline <= 0 {
+		if err := database.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM tg_file_part_delete_state_tab
+WHERE delete_state IN ('pending', 'deleting')`).Scan(&count); err != nil {
+			return 0, fmt.Errorf("count processable block deletes: %w", err)
+		}
+		return count, nil
+	}
+	if err := database.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM tg_file_part_delete_state_tab
+WHERE delete_state IN ('pending', 'deleting') AND uploaded_at + ? > ?`,
+		deleteDeadline.Milliseconds(),
+		now,
+	).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count processable block deletes: %w", err)
+	}
+	return count, nil
 }
 
 func readBlockDeleteStateCounts(

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -439,4 +440,92 @@ func TestDecodeBackupDeleteReferenceIsStrict(t *testing.T) {
 	require.Equal(t, 1, target.Version)
 	require.Error(t, decodeBackupDeleteReference(`{"v":1,"unknown":true}`, &target))
 	require.Error(t, decodeBackupDeleteReference(`{"v":1}{}`, &target))
+}
+
+func TestAuditProcessableDeleteCountRespectsBackendPolicy(t *testing.T) {
+	databaseFile := filepath.Join(t.TempDir(), "policy-audit.db")
+	database, err := db.Open(databaseFile)
+	require.NoError(t, err)
+	now := time.Now()
+	oldUploaded := now.Add(-72 * time.Hour).UnixMilli()
+	freshUploaded := now.Add(-time.Hour).UnixMilli()
+	nowMillis := now.UnixMilli()
+	_, err = database.ExecContext(t.Context(), `
+INSERT INTO tg_file_tab (
+    file_id, file_size, file_part_count, file_state, ctime, mtime
+) VALUES
+    (401, 4, 1, 2, ?, ?),
+    (402, 4, 1, 2, ?, ?),
+    (403, 4, 1, 2, ?, ?);`,
+		nowMillis, nowMillis,
+		nowMillis, nowMillis,
+		nowMillis, nowMillis,
+	)
+	require.NoError(t, err)
+	_, err = database.ExecContext(t.Context(), `
+INSERT INTO tg_file_part_tab (
+    file_id, file_part_id, file_key, file_part_md5, file_part_size, ctime, mtime
+) VALUES
+    (401, 0, 'k1', 'm1', 4, ?, ?),
+    (402, 0, 'k2', 'm2', 4, ?, ?),
+    (403, 0, 'k3', 'm3', 4, ?, ?);`,
+		nowMillis, nowMillis,
+		nowMillis, nowMillis,
+		nowMillis, nowMillis,
+	)
+	require.NoError(t, err)
+	_, err = database.ExecContext(t.Context(), `
+INSERT INTO tg_file_part_delete_state_tab (
+    file_id, file_part_id, backend_kind, delete_ref, uploaded_at, delete_state,
+    attempt_count, next_attempt_at, lease_until, last_attempt_at, last_error_code,
+    deleted_at, ctime, mtime
+) VALUES
+    (401, 0, 'telegram', 'ref1', ?, 'pending', 0, 0, 0, 0, '', 0, ?, ?),
+    (402, 0, 'telegram', 'ref2', ?, 'pending', 0, 0, 0, 0, '', 0, ?, ?),
+    (403, 0, 'localfile', 'ref3', ?, 'pending', 0, 0, 0, 0, '', 0, ?, ?);`,
+		oldUploaded, nowMillis, nowMillis,
+		freshUploaded, nowMillis, nowMillis,
+		oldUploaded, nowMillis, nowMillis,
+	)
+	require.NoError(t, err)
+	require.NoError(t, database.Close())
+
+	report, err := AuditWithOptions(t.Context(), databaseFile, AuditOptions{
+		BackendKind:    "localfile",
+		DeleteDeadline: 0,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(3), report.BlockDeleteCountByState["pending"])
+	require.Equal(t, int64(3), report.ProcessableDeleteCount)
+
+	report, err = AuditWithOptions(t.Context(), databaseFile, AuditOptions{
+		BackendKind:    "telegram",
+		DeleteDeadline: 47 * time.Hour,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(3), report.BlockDeleteCountByState["pending"])
+	require.Equal(t, int64(1), report.ProcessableDeleteCount)
+
+	tgConfigPath := filepath.Join(t.TempDir(), "tg.json")
+	require.NoError(t, os.WriteFile(tgConfigPath, []byte(`{
+		"db_file": "/data/data.db",
+		"bot_kind": "telegram",
+		"bot_config": {"chatid": 123, "token": "999:secret"}
+	}`), 0o600))
+	tgAuditCfg, err := ReadAuditConfig(tgConfigPath)
+	require.NoError(t, err)
+	require.Equal(t, 47*time.Hour, tgAuditCfg.DeleteDeadline)
+	require.Equal(t, int64(999), tgAuditCfg.TelegramBotID)
+	require.Equal(t, int64(123), tgAuditCfg.TelegramChatID)
+
+	localDir := filepath.Join(t.TempDir(), "must-not-be-created")
+	localConfigPath := filepath.Join(t.TempDir(), "local.json")
+	require.NoError(t, os.WriteFile(localConfigPath, []byte(
+		`{"db_file":"/data/data.db","bot_kind":"localfile","bot_config":{"dir":`+
+			strconv.Quote(localDir)+`}}`,
+	), 0o600))
+	localAuditCfg, err := ReadAuditConfig(localConfigPath)
+	require.NoError(t, err)
+	require.Zero(t, localAuditCfg.DeleteDeadline)
+	require.NoDirExists(t, localDir)
 }

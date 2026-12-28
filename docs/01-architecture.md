@@ -115,12 +115,23 @@ public-read 对象读取若携带有效凭据，该用户仍必须具备 `s3:rea
 
 ## 5. BlockIO 与 Telegram 边界
 
-`blockio.IBlockIO` 提供实现名称、单块上限、上传、按偏移下载和批量删除。上传结果同时
-包含：
+`blockio.IBlockIO` 提供实现名称、单块上限、上传、按偏移下载和批量删除。后端构造与在线
+初始化分离：
+
+- `blockio.Create` 仅解析校验配置并构造后端实例，不执行网络调用或本地目录创建；`check-config`
+  与只读 `audit` 直接从该实例读取 `MaxFileSize()`、`DeletePolicy()` 与本地数据目录，保证
+  单一数据源且无副作用；
+- `blockio.Init` 仅在在线运行路径（如 `serve`、`backup`）中执行需要外部副作用的初始化
+  （例如 Telegram Bot 握手或 `localfile` 目录创建）；
+- `DeletePolicyProvider` 声明后端的删除窗口截止时间（`0` 表示不过期）、单批最大删除数与
+  单次删除超时；`LocalDataDirProvider` 声明需要与 L2 缓存隔离的本地目录；`rotateIO`
+  透明透传这些能力。
+
+上传结果同时包含：
 
 - `FileKey`：后续下载使用的不透明标识；
-- `DeleteRef`：能够定位原 Telegram message 的版本化引用；
-- `UploadedAt`：判断 Telegram 删除时限的服务端时间。
+- `DeleteRef`：能够定位后端对象的版本化引用；
+- `UploadedAt`：后端确认的上传时间，供有删除窗口限制的后端判断截止时间。
 
 Telegram 后端的稳定约束：
 
@@ -130,7 +141,8 @@ Telegram 后端的稳定约束：
 - 上传是非幂等操作，不自动重试；
 - 上传和删除分别串行；相邻上传按配置间隔，相邻删除至少间隔一秒；
 - 删除引用绑定当前 bot、chat 和 message，解析时拒绝未知字段和身份不匹配；
-- `deleteMessages` 每批最多 100 条，普通消息只能在 Telegram 的 48 小时窗口内删除。
+- `deleteMessages` 每批最多 100 条，安全删除截止窗口为 47 小时（Telegram 普通消息限制为
+  48 小时）；`localfile` 和 `mem` 后端无删除截止时间限制。
 
 FileKey 和 DeleteRef 都是后端数据，日志和外部响应不得输出其完整值。
 
@@ -180,10 +192,13 @@ Part 或 durable outbox，也不调用 BlockIO 删除。
 
 ## 7. Composite 与删除状态机
 
-普通上传生成 layout v1 File，其 Telegram Part 直接记录在 `tg_file_part_tab`。Multipart
-的每个 S3 part 也是一个 layout v1 File；Complete 只创建 layout v2 Composite File，
-按顺序引用这些 source File，不重新下载或上传 Telegram message。所有读取入口最终都通过
-`FileManager.OpenFile`，因此 S3、直链、WebDAV、管理后台和备份可以透明读取两种 layout。
+普通上传生成 layout v1 File，其物理 Part 直接记录在 `tg_file_part_tab`。流式读取和
+Seek 优先依据各 Part 持久化的 `file_part_size` 定位分片偏移，仅对缺少 `file_part_size`
+的历史记录（`-1`）回退到当前 BlockIO 的 `MaxFileSize()`，因此调大或调小后端单块上限、
+或经逻辑备份导入不同块大小的目标后端后仍可准确读取。Multipart 的每个 S3 part 也是
+一个 layout v1 File；Complete 只创建 layout v2 Composite File，按顺序引用这些 source
+File，不重新下载或上传后端块。所有读取入口最终都通过 `FileManager.OpenFile`，因此
+S3、直链、WebDAV、管理后台和备份可以透明读取两种 layout。
 
 S3 additional checksum 的计算边界是 S3 Part 和最终对象，不是 Telegram message。
 UploadPart 在流式写入 Telegram 的同时计算并校验 checksum；Complete 只读取 SQLite 中
@@ -197,12 +212,13 @@ Telegram 消息删除不是 Mapping 事务中的同步网络调用。以下操�
 - WebDAV DELETE，以及 COPY/MOVE 覆盖的目标子树；
 - Multipart Abort、过期、相同 PartNumber 替换、Complete 未选择和上传失败补偿。
 
-后台 worker：
+后台 worker 按当前 BlockIO 的 `DeletePolicy` 运行：
 
-1. 恢复过期的 `deleting` lease；
-2. 按上传时间领取至多 100 个 `pending` Part；
+1. 恢复过期的 `deleting` lease（lease 时长不小于单次删除超时与安全缓冲之和）；
+2. 按上传时间领取至多 `BatchSize` 个 `pending` Part；
 3. 再次确认 File 没有直接 Mapping、已发布 Composite 或 active Multipart 引用；
-4. 在 47 小时安全截止时间内调用 BlockIO 删除；
+4. 若后端配置了非零 `Deadline`（例如 Telegram 的 47 小时安全截止时间），仅在截止时间内
+   调用 BlockIO 删除，超期记为 `expired`；`Deadline` 为 `0` 的后端不因上传时长过期；
 5. 根据成功、限流、临时错误或永久错误写入终态或下次重试时间。
 
 读取、List、HEAD、PROPFIND、启动、migration、audit、无删除/覆盖的 Mapping 操作以及
