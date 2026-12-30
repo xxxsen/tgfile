@@ -13,7 +13,7 @@ import (
 	"github.com/xxxsen/tgfile/backupfmt"
 	"github.com/xxxsen/tgfile/backupmgr"
 	"github.com/xxxsen/tgfile/blockio"
-	_ "github.com/xxxsen/tgfile/blockio/register"
+	blockioreg "github.com/xxxsen/tgfile/blockio/register"
 	"github.com/xxxsen/tgfile/config"
 	"github.com/xxxsen/tgfile/db"
 	"github.com/xxxsen/tgfile/filemgr"
@@ -96,6 +96,7 @@ func runServer(ctx context.Context, serviceConfig *config.Config) error {
 	if err := idgen.Init(1); err != nil {
 		return fmt.Errorf("init idgen: %w", err)
 	}
+	blockioreg.Register()
 	appLogger.Info("recv config", serviceConfig.SafeLogFields()...)
 	appLogger.Info("current available blockio", zap.Strings("list", blockio.List()))
 	appLogger.Info("current use blockio impl", zap.String("name", serviceConfig.BotKind))
@@ -361,6 +362,7 @@ func buildFileManager(
 			return nil, nil, fmt.Errorf("build file cache binding: %w", err)
 		}
 	}
+	blockioreg.Register()
 	blockStorage, err := blockio.Create(serviceConfig.BotKind, serviceConfig.BotInfo)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create block io failed, kind:%s, err:%w", serviceConfig.BotKind, err)

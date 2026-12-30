@@ -61,6 +61,7 @@ func newRootCommand(ctx context.Context) *cobra.Command {
 		newCheckKeyCommand(),
 		newCheckConfigCommand(ctx),
 		newBackupCommand(ctx),
+		newGDriveCommand(ctx),
 	)
 	return command
 }

@@ -427,7 +427,10 @@ Web 管理后台内嵌于服务二进制，提供路径浏览、下载、条件�
 - `check-key --key=...`：纯计算校验直链 key。
 - `backup export --config=... --scope=... --output=...`：生成并验证逻辑归档；
 - `backup verify --config=... --input=...`：不连接数据库和后端的离线校验；
-- `backup import --config=... --input=... --conflict=...`：恢复并等待持久化 Job 终态。
+- `backup import --config=... --input=... --conflict=...`：恢复并等待持久化 Job 终态；
+- `gdrive auth --client-id=... --client-secret=...`：通过本地 loopback OAuth 2.0 PKCE 流程
+  获取 Google Drive Refresh Token，并可选自动创建归属当前 OAuth Client 的根目录，输出可直接
+  粘贴的 `bot_config` 片段。
 
 `check-config`、`audit`、`check-key` 和 `backup verify` 不得初始化 Telegram、缓存或
 HTTP 服务。`backup export/import` 需要数据库和配置的 BlockIO，但不启动 HTTP。根命令

@@ -25,12 +25,14 @@ func newAuditCommand(ctx context.Context) *cobra.Command {
 				return fmt.Errorf("read audit config: %w", err)
 			}
 			report, err := maintenance.AuditWithOptions(ctx, auditConfig.DatabaseFile, maintenance.AuditOptions{
-				S3Buckets:      auditConfig.S3Buckets,
-				BackendKind:    auditConfig.BackendKind,
-				DeleteDeadline: auditConfig.DeleteDeadline,
-				BackupWorkDir:  auditConfig.BackupWorkDir,
-				TelegramBotID:  auditConfig.TelegramBotID,
-				TelegramChatID: auditConfig.TelegramChatID,
+				S3Buckets:          auditConfig.S3Buckets,
+				BackendKind:        auditConfig.BackendKind,
+				DeleteDeadline:     auditConfig.DeleteDeadline,
+				BackupWorkDir:      auditConfig.BackupWorkDir,
+				TelegramBotID:      auditConfig.TelegramBotID,
+				TelegramChatID:     auditConfig.TelegramChatID,
+				GDriveRootFolderID: auditConfig.GDriveRootFolderID,
+				GDriveDriveID:      auditConfig.GDriveDriveID,
 			})
 			if err != nil {
 				return fmt.Errorf("audit database: %w", err)

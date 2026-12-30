@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/xxxsen/tgfile/blockio/gdrive"
 )
 
 func readBackupAudit(
@@ -226,9 +228,23 @@ func readBackupDeleteRefTargets(
 	report *AuditReport,
 	options AuditOptions,
 ) error {
-	if options.BackendKind != "telegram" ||
-		options.TelegramBotID <= 0 ||
-		options.TelegramChatID == 0 {
+	switch options.BackendKind {
+	case "telegram":
+		return readTelegramBackupDeleteRefTargets(ctx, database, report, options)
+	case "gdrive":
+		return readGDriveBackupDeleteRefTargets(ctx, database, report, options)
+	default:
+		return nil
+	}
+}
+
+func readTelegramBackupDeleteRefTargets(
+	ctx context.Context,
+	database *sql.DB,
+	report *AuditReport,
+	options AuditOptions,
+) error {
+	if options.TelegramBotID <= 0 || options.TelegramChatID == 0 {
 		return nil
 	}
 	rows, err := database.QueryContext(
@@ -261,6 +277,50 @@ WHERE backend_kind = 'telegram' AND delete_state IN ('live', 'pending', 'deletin
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("iterate Telegram backup deletion references: %w", err)
+	}
+	return nil
+}
+
+func readGDriveBackupDeleteRefTargets(
+	ctx context.Context,
+	database *sql.DB,
+	report *AuditReport,
+	options AuditOptions,
+) error {
+	if options.GDriveRootFolderID == "" {
+		return nil
+	}
+	rows, err := database.QueryContext(
+		ctx,
+		`SELECT delete_ref FROM tg_file_part_delete_state_tab
+WHERE backend_kind = 'gdrive' AND delete_state IN ('live', 'pending', 'deleting')`,
+	)
+	if err != nil {
+		return fmt.Errorf("query gdrive backup deletion references: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return fmt.Errorf("scan gdrive backup deletion reference: %w", err)
+		}
+		var reference struct {
+			Version      int    `json:"v"`
+			RootFolderID string `json:"root_folder_id"`
+			DriveID      string `json:"drive_id"`
+			FileID       string `json:"file_id"`
+		}
+		if len(raw) > 1024 ||
+			decodeBackupDeleteReference(raw, &reference) != nil ||
+			reference.Version != 1 ||
+			reference.RootFolderID != options.GDriveRootFolderID ||
+			reference.DriveID != options.GDriveDriveID ||
+			!gdrive.IsValidID(reference.FileID) {
+			report.BackupDeleteRefTargetMismatch++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate gdrive backup deletion references: %w", err)
 	}
 	return nil
 }

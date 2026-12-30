@@ -528,4 +528,58 @@ INSERT INTO tg_file_part_delete_state_tab (
 	require.NoError(t, err)
 	require.Zero(t, localAuditCfg.DeleteDeadline)
 	require.NoDirExists(t, localDir)
+
+	gdriveConfigPath := filepath.Join(t.TempDir(), "gdrive.json")
+	require.NoError(t, os.WriteFile(gdriveConfigPath, []byte(`{
+		"db_file": "/data/data.db",
+		"bot_kind": "gdrive",
+		"bot_config": {
+			"auth_type": "oauth2",
+			"client_id": "cid",
+			"client_secret": "csec",
+			"refresh_token": "rtok",
+			"root_folder_id": "folder_root",
+			"drive_id": "shared_drive_1"
+		}
+	}`), 0o600))
+	gdriveAuditCfg, err := ReadAuditConfig(gdriveConfigPath)
+	require.NoError(t, err)
+	require.Zero(t, gdriveAuditCfg.DeleteDeadline)
+	require.Equal(t, "folder_root", gdriveAuditCfg.GDriveRootFolderID)
+	require.Equal(t, "shared_drive_1", gdriveAuditCfg.GDriveDriveID)
+
+	gdriveDB := filepath.Join(t.TempDir(), "gdrive-audit.db")
+	dbConn, err := db.Open(gdriveDB)
+	require.NoError(t, err)
+	_, err = dbConn.ExecContext(t.Context(), `
+INSERT INTO tg_file_tab (file_id, file_size, file_part_count, file_state, ctime, mtime)
+VALUES (501, 4, 1, 2, ?, ?), (502, 4, 1, 2, ?, ?);`, nowMillis, nowMillis, nowMillis, nowMillis)
+	require.NoError(t, err)
+	_, err = dbConn.ExecContext(t.Context(), `
+INSERT INTO tg_file_part_tab (file_id, file_part_id, file_key, file_part_md5, file_part_size, ctime, mtime)
+VALUES (501, 0, 'f1', 'm1', 4, ?, ?), (502, 0, 'f2', 'm2', 4, ?, ?);`, nowMillis, nowMillis, nowMillis, nowMillis)
+	require.NoError(t, err)
+	_, err = dbConn.ExecContext(t.Context(), `
+INSERT INTO tg_file_part_delete_state_tab (
+    file_id, file_part_id, backend_kind, delete_ref, uploaded_at, delete_state,
+    attempt_count, next_attempt_at, lease_until, last_attempt_at, last_error_code,
+    deleted_at, ctime, mtime
+) VALUES
+    (501, 0, 'gdrive', '{"v":1,"root_folder_id":"folder_root","drive_id":"shared_drive_1","file_id":"f1"}', ?, 'live', 0, 0, 0, 0, '', 0, ?, ?),
+    (502, 0, 'gdrive', '{"v":1,"root_folder_id":"wrong_folder","drive_id":"shared_drive_1","file_id":"f2"}', ?, 'pending', 0, 0, 0, 0, '', 0, ?, ?);`,
+		oldUploaded, nowMillis, nowMillis,
+		oldUploaded, nowMillis, nowMillis,
+	)
+	require.NoError(t, err)
+	require.NoError(t, dbConn.Close())
+
+	gdriveReport, err := AuditWithOptions(t.Context(), gdriveDB, AuditOptions{
+		BackendKind:        "gdrive",
+		DeleteDeadline:     gdriveAuditCfg.DeleteDeadline,
+		GDriveRootFolderID: gdriveAuditCfg.GDriveRootFolderID,
+		GDriveDriveID:      gdriveAuditCfg.GDriveDriveID,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), gdriveReport.ProcessableDeleteCount)
+	require.Equal(t, int64(1), gdriveReport.BackupDeleteRefTargetMismatch)
 }
