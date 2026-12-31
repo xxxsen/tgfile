@@ -39,7 +39,12 @@ func (g *gdriveBlockIO) Upload(ctx context.Context, r io.Reader) (*blockio.Uploa
 		return nil, fmt.Errorf("wait for gdrive upload slot: %w", ctx.Err())
 	}
 
-	sessionURI, err := g.initiateUploadSession(ctx)
+	fileName := uuid.NewString()
+	shard, err := shardNameForFile(fileName)
+	if err != nil {
+		return nil, err
+	}
+	sessionURI, err := g.initiateShardedUploadSession(ctx, fileName, shard)
 	if err != nil {
 		return nil, err
 	}
@@ -51,10 +56,35 @@ func (g *gdriveBlockIO) Upload(ctx context.Context, r io.Reader) (*blockio.Uploa
 	return g.buildUploadResult(uploaded)
 }
 
-func (g *gdriveBlockIO) initiateUploadSession(ctx context.Context) (string, error) {
+func (g *gdriveBlockIO) initiateShardedUploadSession(
+	ctx context.Context,
+	fileName, shard string,
+) (string, error) {
+	for attempt := range 2 {
+		parentID, err := g.resolveShardFolder(ctx, shard)
+		if err != nil {
+			return "", err
+		}
+		sessionURI, err := g.initiateUploadSession(ctx, fileName, parentID)
+		if err == nil {
+			return sessionURI, nil
+		}
+		if attempt == 0 && isHTTPStatusError(err, http.StatusNotFound) {
+			g.invalidateShardFolder(shard, parentID)
+			continue
+		}
+		return "", err
+	}
+	return "", errInvalidUploadSession
+}
+
+func (g *gdriveBlockIO) initiateUploadSession(
+	ctx context.Context,
+	fileName, parentFolderID string,
+) (string, error) {
 	metadata, err := json.Marshal(map[string]any{
-		"name":     uuid.NewString(),
-		"parents":  []string{g.rootFolderID},
+		"name":     fileName,
+		"parents":  []string{parentFolderID},
 		"mimeType": "application/octet-stream",
 	})
 	if err != nil {
