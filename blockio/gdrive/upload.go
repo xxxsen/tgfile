@@ -78,14 +78,27 @@ func (g *gdriveBlockIO) initiateShardedUploadSession(
 	return "", errInvalidUploadSession
 }
 
+type uploadFileMetadata struct {
+	Name     string   `json:"name"`
+	Parents  []string `json:"parents"`
+	MimeType string   `json:"mimeType"`
+}
+
 func (g *gdriveBlockIO) initiateUploadSession(
 	ctx context.Context,
 	fileName, parentFolderID string,
 ) (string, error) {
-	metadata, err := json.Marshal(map[string]any{
-		"name":     fileName,
-		"parents":  []string{parentFolderID},
-		"mimeType": "application/octet-stream",
+	return g.initiateUploadSessionWithMIME(ctx, fileName, parentFolderID, "application/octet-stream")
+}
+
+func (g *gdriveBlockIO) initiateUploadSessionWithMIME(
+	ctx context.Context,
+	fileName, parentFolderID, mimeType string,
+) (string, error) {
+	metadata, err := json.Marshal(uploadFileMetadata{
+		Name:     fileName,
+		Parents:  []string{parentFolderID},
+		MimeType: mimeType,
 	})
 	if err != nil {
 		return "", fmt.Errorf("encode gdrive upload metadata: %w", err)
@@ -94,7 +107,7 @@ func (g *gdriveBlockIO) initiateUploadSession(
 
 	var lastErr error
 	for attempt := range defaultRetryCount {
-		location, retry, retryAfter, attemptErr := g.initiateSessionWithAuthRefresh(ctx, endpoint, metadata)
+		location, retry, retryAfter, attemptErr := g.initiateSessionWithAuthRefresh(ctx, endpoint, mimeType, metadata)
 		if attemptErr == nil {
 			return location, nil
 		}
@@ -111,7 +124,7 @@ func (g *gdriveBlockIO) initiateUploadSession(
 
 func (g *gdriveBlockIO) initiateSessionWithAuthRefresh(
 	ctx context.Context,
-	endpoint string,
+	endpoint, mimeType string,
 	metadata []byte,
 ) (string, bool, time.Duration, error) {
 	for attempt := range 2 {
@@ -120,7 +133,7 @@ func (g *gdriveBlockIO) initiateSessionWithAuthRefresh(
 			retry, retryAfter := isRetryableTokenError(err)
 			return "", retry, retryAfter, err
 		}
-		location, retryAuth, retry, retryAfter, err := g.requestUploadSession(ctx, endpoint, token, metadata)
+		location, retryAuth, retry, retryAfter, err := g.requestUploadSession(ctx, endpoint, token, mimeType, metadata)
 		if err == nil {
 			return location, false, 0, nil
 		}
@@ -135,7 +148,7 @@ func (g *gdriveBlockIO) initiateSessionWithAuthRefresh(
 
 func (g *gdriveBlockIO) requestUploadSession(
 	ctx context.Context,
-	endpoint, token string,
+	endpoint, token, mimeType string,
 	metadata []byte,
 ) (string, bool, bool, time.Duration, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(metadata))
@@ -144,7 +157,7 @@ func (g *gdriveBlockIO) requestUploadSession(
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json; charset=UTF-8")
-	req.Header.Set("X-Upload-Content-Type", "application/octet-stream")
+	req.Header.Set("X-Upload-Content-Type", mimeType)
 	resp, err := g.client.Do(req)
 	if err != nil {
 		return "", false, false, 0, &operationError{operation: "upload session initiation", cause: err}

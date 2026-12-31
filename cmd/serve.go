@@ -15,6 +15,7 @@ import (
 	"github.com/xxxsen/tgfile/blockio"
 	blockioreg "github.com/xxxsen/tgfile/blockio/register"
 	"github.com/xxxsen/tgfile/config"
+	"github.com/xxxsen/tgfile/dao"
 	"github.com/xxxsen/tgfile/db"
 	"github.com/xxxsen/tgfile/filemgr"
 	"github.com/xxxsen/tgfile/server"
@@ -291,7 +292,7 @@ func toBackupManagerOptions(
 			MaxUserMetaBytes: backupfmt.DefaultLimits().MaxUserMetaBytes,
 		},
 		RequiredBuckets:   buckets,
-		SchemaVersion:     13,
+		SchemaVersion:     14,
 		MaxPartSize:       maxPartSize,
 		ArtifactRetention: time.Duration(serviceConfig.Backup.ArtifactRetentionHours) * time.Hour,
 		JobRetention:      time.Duration(serviceConfig.Backup.JobRetentionDays) * 24 * time.Hour,
@@ -367,6 +368,7 @@ func buildFileManager(
 	if err != nil {
 		return nil, nil, fmt.Errorf("create block io failed, kind:%s, err:%w", serviceConfig.BotKind, err)
 	}
+	blockio.BindAppConfigStore(blockStorage, dao.NewAppConfigDao(db.GetClient()))
 	if err := blockio.Init(ctx, blockStorage); err != nil {
 		return nil, nil, fmt.Errorf("init block io failed, kind:%s, err:%w", serviceConfig.BotKind, err)
 	}

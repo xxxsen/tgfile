@@ -721,12 +721,12 @@ func TestValidateGDriveConfigurationAndSecretRedaction(t *testing.T) {
 		DBFile:  filepath.Join(root, "data.db"),
 		BotKind: "gdrive",
 		BotInfo: map[string]any{
-			"auth_type":      "oauth2",
-			"client_id":      "cid",
-			"client_secret":  clientSecret,
-			"refresh_token":  refreshValue,
-			"root_folder_id": "folder_abc",
-			"block_size":     64 * 1024 * 1024,
+			"auth_type":        "oauth2",
+			"client_id":        "cid",
+			"client_secret":    clientSecret,
+			"refresh_token":    refreshValue,
+			"root_folder_name": "tgfile-blocks",
+			"block_size":       64 * 1024 * 1024,
 		},
 		S3: S3Config{
 			Enable:        true,
@@ -751,12 +751,12 @@ func TestValidateGDriveConfigurationAndSecretRedaction(t *testing.T) {
 
 	tooLarge := *value
 	tooLarge.BotInfo = map[string]any{
-		"auth_type":      "oauth2",
-		"client_id":      "cid",
-		"client_secret":  clientSecret,
-		"refresh_token":  refreshValue,
-		"root_folder_id": "folder_abc",
-		"block_size":     1024,
+		"auth_type":        "oauth2",
+		"client_id":        "cid",
+		"client_secret":    clientSecret,
+		"refresh_token":    refreshValue,
+		"root_folder_name": "tgfile-blocks",
+		"block_size":       1024,
 	}
 	tooLarge.S3.MaxObjectSize = maxFilePartCount*1024 + 1
 	require.ErrorIs(t, tooLarge.Validate(), errInvalidConfig)
@@ -767,4 +767,14 @@ func TestValidateGDriveConfigurationAndSecretRedaction(t *testing.T) {
 		"client_id": "cid",
 	}
 	require.ErrorIs(t, badGDrive.Validate(), errInvalidConfig)
+
+	legacyRootID := *value
+	legacyRootID.BotInfo = map[string]any{
+		"auth_type":      "oauth2",
+		"client_id":      "cid",
+		"client_secret":  clientSecret,
+		"refresh_token":  refreshValue,
+		"root_folder_id": "folder_abc",
+	}
+	require.ErrorIs(t, legacyRootID.Validate(), errInvalidConfig)
 }

@@ -54,6 +54,7 @@ type deleteReference struct {
 }
 
 type gdriveBlockIO struct {
+	rootFolderName    string
 	rootFolderID      string
 	driveID           string
 	blockSize         int64
@@ -65,6 +66,7 @@ type gdriveBlockIO struct {
 	client            *http.Client
 	tokenSource       *cachedTokenSource
 	uploadSem         chan struct{}
+	appConfigStore    blockio.AppConfigStore
 
 	shardMu       sync.Mutex
 	shardFolders  map[string]string
@@ -112,7 +114,7 @@ func newUninit(
 		return nil, errInvalidAuthType
 	}
 	return &gdriveBlockIO{
-		rootFolderID:      parsed.rootFolderID,
+		rootFolderName:    parsed.rootFolderName,
 		driveID:           parsed.driveID,
 		blockSize:         parsed.blockSize,
 		chunkSize:         parsed.chunkSize,
@@ -144,6 +146,12 @@ func (g *gdriveBlockIO) isInitialized() bool {
 	return g.initialized.Load()
 }
 
+func (g *gdriveBlockIO) BindAppConfigStore(store blockio.AppConfigStore) {
+	g.initMu.Lock()
+	defer g.initMu.Unlock()
+	g.appConfigStore = store
+}
+
 func (g *gdriveBlockIO) Init(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("init gdrive backend: %w", err)
@@ -153,7 +161,7 @@ func (g *gdriveBlockIO) Init(ctx context.Context) error {
 	if g.initialized.Load() {
 		return nil
 	}
-	if err := g.verifyRootFolder(ctx); err != nil {
+	if err := g.resolveAndBindRootFolder(ctx); err != nil {
 		return err
 	}
 	if err := g.preloadShardFolders(ctx); err != nil {
@@ -161,77 +169,6 @@ func (g *gdriveBlockIO) Init(ctx context.Context) error {
 	}
 	g.initialized.Store(true)
 	return nil
-}
-
-func (g *gdriveBlockIO) verifyRootFolder(ctx context.Context) error {
-	endpoint := fmt.Sprintf(
-		"%s/files/%s?fields=id,mimeType,trashed,driveId&supportsAllDrives=true",
-		g.apiBaseURL,
-		url.PathEscape(g.rootFolderID),
-	)
-	for attempt := range 2 {
-		token, err := g.tokenSource.Token(ctx)
-		if err != nil {
-			return err
-		}
-		retryAuth, err := g.verifyRootFolderOnce(ctx, endpoint, token)
-		if err == nil {
-			return nil
-		}
-		if retryAuth && attempt == 0 {
-			g.tokenSource.Invalidate(token)
-			continue
-		}
-		return err
-	}
-	return errInvalidRootFolder
-}
-
-func (g *gdriveBlockIO) verifyRootFolderOnce(ctx context.Context, endpoint, token string) (bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return false, &operationError{operation: "root folder verification request", cause: err}
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return false, &operationError{operation: "root folder verification", cause: err}
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode == http.StatusUnauthorized {
-		return true, &operationError{
-			operation: "root folder verification",
-			status:    resp.StatusCode,
-			cause:     ErrUnexpectedHTTPStatus,
-		}
-	}
-	if resp.StatusCode/100 != 2 {
-		reason := parseDriveErrorReason(resp.Body)
-		return false, &operationError{
-			operation: "root folder verification",
-			status:    resp.StatusCode,
-			reason:    reason,
-			cause:     ErrUnexpectedHTTPStatus,
-		}
-	}
-	var folder struct {
-		ID       string `json:"id"`
-		MimeType string `json:"mimeType"`
-		Trashed  bool   `json:"trashed"`
-		DriveID  string `json:"driveId"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxErrorBodyBytes)).Decode(&folder); err != nil {
-		return false, fmt.Errorf("decode gdrive root folder response: %w", err)
-	}
-	if folder.ID != g.rootFolderID || folder.MimeType != folderMIMEType || folder.Trashed {
-		return false, errInvalidRootFolder
-	}
-	if g.driveID != "" && folder.DriveID != g.driveID {
-		return false, errInvalidRootFolder
-	}
-	return false, nil
 }
 
 func (g *gdriveBlockIO) Download(ctx context.Context, filekey string, pos int64) (io.ReadCloser, error) {

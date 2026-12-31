@@ -55,6 +55,19 @@ type Initializer interface {
 	Init(ctx context.Context) error
 }
 
+// AppConfigStore persists typed JSON structs in app_config_tab.
+// Values must be Go structs (never maps).
+type AppConfigStore interface {
+	Get(ctx context.Context, key string, out any) (bool, error)
+	Set(ctx context.Context, key string, value any) error
+}
+
+// AppConfigStoreBinder is optionally implemented by IBlockIO backends that bind
+// runtime storage identity metadata into app_config_tab.
+type AppConfigStoreBinder interface {
+	BindAppConfigStore(store AppConfigStore)
+}
+
 type UploadResult struct {
 	FileKey    string
 	DeleteRef  string
@@ -88,6 +101,15 @@ func Create(name string, args any) (IBlockIO, error) {
 		return nil, fmt.Errorf("%w: %s", ErrTypeNotFound, name)
 	}
 	return fn(args)
+}
+
+func BindAppConfigStore(bkio IBlockIO, store AppConfigStore) {
+	if bkio == nil || store == nil {
+		return
+	}
+	if binder, ok := bkio.(AppConfigStoreBinder); ok {
+		binder.BindAppConfigStore(store)
+	}
 }
 
 func Init(ctx context.Context, bkio IBlockIO) error {

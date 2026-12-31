@@ -538,18 +538,22 @@ INSERT INTO tg_file_part_delete_state_tab (
 			"client_id": "cid",
 			"client_secret": "csec",
 			"refresh_token": "rtok",
-			"root_folder_id": "folder_root",
+			"root_folder_name": "tgfile-blocks",
 			"drive_id": "shared_drive_1"
 		}
 	}`), 0o600))
 	gdriveAuditCfg, err := ReadAuditConfig(gdriveConfigPath)
 	require.NoError(t, err)
 	require.Zero(t, gdriveAuditCfg.DeleteDeadline)
-	require.Equal(t, "folder_root", gdriveAuditCfg.GDriveRootFolderID)
 	require.Equal(t, "shared_drive_1", gdriveAuditCfg.GDriveDriveID)
 
 	gdriveDB := filepath.Join(t.TempDir(), "gdrive-audit.db")
 	dbConn, err := db.Open(gdriveDB)
+	require.NoError(t, err)
+	_, err = dbConn.ExecContext(t.Context(), `
+INSERT INTO app_config_tab (config_key, config_value, ctime, mtime)
+VALUES ('gdrive.root', '{"root_folder_id":"folder_root","root_folder_name":"tgfile-blocks","drive_id":"shared_drive_1"}', ?, ?);`,
+		nowMillis, nowMillis)
 	require.NoError(t, err)
 	_, err = dbConn.ExecContext(t.Context(), `
 INSERT INTO tg_file_tab (file_id, file_size, file_part_count, file_state, ctime, mtime)
@@ -574,10 +578,9 @@ INSERT INTO tg_file_part_delete_state_tab (
 	require.NoError(t, dbConn.Close())
 
 	gdriveReport, err := AuditWithOptions(t.Context(), gdriveDB, AuditOptions{
-		BackendKind:        "gdrive",
-		DeleteDeadline:     gdriveAuditCfg.DeleteDeadline,
-		GDriveRootFolderID: gdriveAuditCfg.GDriveRootFolderID,
-		GDriveDriveID:      gdriveAuditCfg.GDriveDriveID,
+		BackendKind:    "gdrive",
+		DeleteDeadline: gdriveAuditCfg.DeleteDeadline,
+		GDriveDriveID:  gdriveAuditCfg.GDriveDriveID,
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(1), gdriveReport.ProcessableDeleteCount)

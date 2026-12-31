@@ -1,16 +1,11 @@
 package gdrive
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"strconv"
-	"time"
 )
 
 const (
@@ -23,11 +18,6 @@ type shardCall struct {
 	done     chan struct{}
 	folderID string
 	err      error
-}
-
-type shardFolderItem struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
 }
 
 func isValidShardName(name string) bool {
@@ -182,189 +172,10 @@ func (g *gdriveBlockIO) buildShardListEndpoint(shard string) string {
 	return g.apiBaseURL + "/files?" + params.Encode()
 }
 
-func (g *gdriveBlockIO) listShardFolders(ctx context.Context, shard string) ([]shardFolderItem, error) {
-	endpoint := g.buildShardListEndpoint(shard)
-	var lastErr error
-	for attempt := range defaultRetryCount {
-		items, retry, retryAfter, attemptErr := g.listShardFoldersWithAuthRefresh(ctx, endpoint)
-		if attemptErr == nil {
-			return items, nil
-		}
-		lastErr = attemptErr
-		if !retry || attempt == defaultRetryCount-1 {
-			return nil, lastErr
-		}
-		if err := waitBeforeRetry(ctx, attempt, retryAfter); err != nil {
-			return nil, err
-		}
-	}
-	return nil, lastErr
-}
-
-func (g *gdriveBlockIO) listShardFoldersWithAuthRefresh(
-	ctx context.Context,
-	endpoint string,
-) ([]shardFolderItem, bool, time.Duration, error) {
-	for attempt := range 2 {
-		token, err := g.tokenSource.Token(ctx)
-		if err != nil {
-			retry, retryAfter := isRetryableTokenError(err)
-			return nil, retry, retryAfter, err
-		}
-		items, retryAuth, retry, retryAfter, attemptErr := g.requestShardFolderList(ctx, endpoint, token)
-		if attemptErr == nil {
-			return items, false, 0, nil
-		}
-		if retryAuth && attempt == 0 {
-			g.tokenSource.Invalidate(token)
-			continue
-		}
-		return nil, retry, retryAfter, attemptErr
-	}
-	return nil, false, 0, ErrUnexpectedHTTPStatus
-}
-
-func (g *gdriveBlockIO) requestShardFolderList(
-	ctx context.Context,
-	endpoint, token string,
-) ([]shardFolderItem, bool, bool, time.Duration, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, false, false, 0, &operationError{operation: "shard folder list request", cause: err}
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return nil, false, isRetryableTransportError(err), 0, &operationError{
-			operation: "shard folder list",
-			cause:     err,
-		}
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, true, false, 0, &operationError{
-			operation: "shard folder list",
-			status:    resp.StatusCode,
-			cause:     ErrUnexpectedHTTPStatus,
-		}
-	}
-	if resp.StatusCode/100 != 2 {
-		reason := parseDriveErrorReason(resp.Body)
-		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-		return nil, false, isRetryableDriveStatus(resp.StatusCode, reason), retryAfter, &operationError{
-			operation:  "shard folder list",
-			status:     resp.StatusCode,
-			reason:     reason,
-			retryAfter: retryAfter,
-			cause:      ErrUnexpectedHTTPStatus,
-		}
-	}
-	var payload struct {
-		Files []shardFolderItem `json:"files"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxShardListBodyBytes)).Decode(&payload); err != nil {
-		return nil, false, false, 0, fmt.Errorf("decode gdrive shard folder list: %w", err)
-	}
-	return payload.Files, false, false, 0, nil
+func (g *gdriveBlockIO) listShardFolders(ctx context.Context, shard string) ([]driveFolderItem, error) {
+	return g.listDriveFolders(ctx, g.buildShardListEndpoint(shard), "shard folder list", maxShardListBodyBytes)
 }
 
 func (g *gdriveBlockIO) createShardFolder(ctx context.Context, shard string) (string, error) {
-	metadata, err := json.Marshal(map[string]any{
-		"name":     shard,
-		"mimeType": folderMIMEType,
-		"parents":  []string{g.rootFolderID},
-	})
-	if err != nil {
-		return "", fmt.Errorf("encode gdrive shard folder metadata: %w", err)
-	}
-	endpoint := g.apiBaseURL + "/files?fields=id&supportsAllDrives=true"
-	var lastErr error
-	for attempt := range defaultRetryCount {
-		folderID, retry, retryAfter, attemptErr := g.createShardFolderWithAuthRefresh(ctx, endpoint, metadata)
-		if attemptErr == nil {
-			return folderID, nil
-		}
-		lastErr = attemptErr
-		if !retry || attempt == defaultRetryCount-1 {
-			return "", lastErr
-		}
-		if err := waitBeforeRetry(ctx, attempt, retryAfter); err != nil {
-			return "", err
-		}
-	}
-	return "", lastErr
-}
-
-func (g *gdriveBlockIO) createShardFolderWithAuthRefresh(
-	ctx context.Context,
-	endpoint string,
-	metadata []byte,
-) (string, bool, time.Duration, error) {
-	for attempt := range 2 {
-		token, err := g.tokenSource.Token(ctx)
-		if err != nil {
-			retry, retryAfter := isRetryableTokenError(err)
-			return "", retry, retryAfter, err
-		}
-		folderID, retryAuth, retry, retryAfter, attemptErr := g.requestCreateShardFolder(ctx, endpoint, token, metadata)
-		if attemptErr == nil {
-			return folderID, false, 0, nil
-		}
-		if retryAuth && attempt == 0 {
-			g.tokenSource.Invalidate(token)
-			continue
-		}
-		return "", retry, retryAfter, attemptErr
-	}
-	return "", false, 0, ErrUnexpectedHTTPStatus
-}
-
-func (g *gdriveBlockIO) requestCreateShardFolder(
-	ctx context.Context,
-	endpoint, token string,
-	metadata []byte,
-) (string, bool, bool, time.Duration, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(metadata))
-	if err != nil {
-		return "", false, false, 0, &operationError{operation: "shard folder creation request", cause: err}
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json; charset=UTF-8")
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return "", false, false, 0, &operationError{operation: "shard folder creation", cause: err}
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode == http.StatusUnauthorized {
-		return "", true, false, 0, &operationError{
-			operation: "shard folder creation",
-			status:    resp.StatusCode,
-			cause:     ErrUnexpectedHTTPStatus,
-		}
-	}
-	if resp.StatusCode/100 != 2 {
-		reason := parseDriveErrorReason(resp.Body)
-		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-		return "", false, isRetryableDriveStatus(resp.StatusCode, reason), retryAfter, &operationError{
-			operation:  "shard folder creation",
-			status:     resp.StatusCode,
-			reason:     reason,
-			retryAfter: retryAfter,
-			cause:      ErrUnexpectedHTTPStatus,
-		}
-	}
-	var created struct {
-		ID string `json:"id"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxErrorBodyBytes)).Decode(&created); err != nil {
-		return "", false, false, 0, fmt.Errorf("decode gdrive shard folder response: %w", err)
-	}
-	if !isValidDriveID(created.ID) {
-		return "", false, false, 0, errInvalidShardFolder
-	}
-	return created.ID, false, false, 0, nil
+	return g.createFolderUnder(ctx, shard, g.rootFolderID)
 }

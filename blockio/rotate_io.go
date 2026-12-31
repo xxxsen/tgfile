@@ -34,6 +34,10 @@ func (r *rotateIO) LocalDataDirs() []string {
 	return ResolveLocalDataDirs(r.impl)
 }
 
+func (r *rotateIO) BindAppConfigStore(store AppConfigStore) {
+	BindAppConfigStore(r.impl, store)
+}
+
 func (r *rotateIO) Init(ctx context.Context) error {
 	return Init(ctx, r.impl)
 }

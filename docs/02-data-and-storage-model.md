@@ -295,6 +295,18 @@ Job File 可以保留到 Job retention 到期，用于审计新 File 和 Delete 
 Job 全局和按 owner 分页分别使用 `(created_at DESC, job_id DESC)` 与
 `(owner, created_at DESC, job_id DESC)` 索引。这些索引不改变业务行或存量对象语义。
 
+### 2.13 `app_config_tab`
+
+`app_config_tab` 为应用级 KV 持久化表：自增主键 `id`，`config_key` 建有显式唯一索引
+`uk_app_config_key`，`config_value` 强制为合法 JSON 对象（`CHECK (json_valid(config_value)
+AND json_type(config_value) = 'object')`），并记录 `ctime`、`mtime`。
+
+应用代码通过 `dao.IAppConfigDao` 以强类型 Go 结构体读写 JSON，禁止直接对 `map` 进行
+序列化或反序列化，并拒绝未知字段和尾随数据。例如 Google Drive 后端使用 key
+`gdrive.root` 与 `entity.GDriveRootAppConfig` 持久化启动时解析出的 `root_folder_id`、
+`root_folder_name` 与 `drive_id`，用于后续启动防目录漂移校验及离线 `audit` 的
+`DeleteRef` 归属审计。
+
 ## 3. Migration 账本
 
 `schema_migrations` 保存 `version`、`filename`、SQL 原文 SHA-256 和 `applied_at`。
@@ -370,8 +382,9 @@ Mapping 时逐一检查 source File；仍被有效 Mapping/Composite/active uplo
 - final PartNumber 连续性、Part/Segment Size 和 final File Size 一致性；
 - Completed Part checksum 编码、控制记录和对象算法的一致性。
 - Backup Job 状态、终态 Pin、活动 Export 缺失 Pin、stage target 和意外可见 Mapping；
-- Import Part 缺失 live Delete State、artifact/work file 遗失或孤立，以及 Telegram
-  DeleteRef 的 bot/chat/message 身份不匹配。
+- Import Part 缺失 live Delete State、artifact/work file 遗失或孤立，以及 Telegram /
+  Google Drive DeleteRef 身份不匹配（Google Drive 侧依据 `app_config_tab` 中持久化的
+  `gdrive.root` 校验 `root_folder_id` 与 `drive_id`）。
 
 共享 FileID 指标用于发现 private 内容的其他公开入口；它不会自动修改 Mapping 或 ACL。
 
