@@ -98,14 +98,13 @@ type AuditReport struct {
 }
 
 type AuditOptions struct {
-	S3Buckets          []AuditBucket
-	BackendKind        string
-	DeleteDeadline     time.Duration
-	BackupWorkDir      string
-	TelegramBotID      int64
-	TelegramChatID     int64
-	GDriveRootFolderID string
-	GDriveDriveID      string
+	S3Buckets      []AuditBucket
+	BackendKind    string
+	DeleteDeadline time.Duration
+	BackupWorkDir  string
+	TelegramBotID  int64
+	TelegramChatID int64
+	GDriveDriveID  string
 }
 
 type AuditBucket struct {

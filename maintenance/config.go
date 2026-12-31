@@ -17,15 +17,14 @@ import (
 var errDatabaseFileMissing = errors.New("config db_file is empty")
 
 type AuditConfig struct {
-	DatabaseFile       string
-	S3Buckets          []AuditBucket
-	BackendKind        string
-	DeleteDeadline     time.Duration
-	BackupWorkDir      string
-	TelegramBotID      int64
-	TelegramChatID     int64
-	GDriveRootFolderID string
-	GDriveDriveID      string
+	DatabaseFile   string
+	S3Buckets      []AuditBucket
+	BackendKind    string
+	DeleteDeadline time.Duration
+	BackupWorkDir  string
+	TelegramBotID  int64
+	TelegramChatID int64
+	GDriveDriveID  string
 }
 
 func DatabaseFileFromConfig(file string) (string, error) {
@@ -77,33 +76,31 @@ func ReadAuditConfig(file string) (*AuditConfig, error) {
 		buckets = append(buckets, AuditBucket{Name: bucket.Name, ACL: bucket.ACL})
 	}
 	botID, chatID := parseTelegramAuditIdentity(value.BotConfig)
-	gdriveRootFolderID, gdriveDriveID := parseGDriveAuditIdentity(value.BotConfig)
+	gdriveDriveID := parseGDriveAuditIdentity(value.BotConfig)
 	deleteDeadline := resolveAuditConfigDeleteDeadline(value.BotKind, value.BotConfig)
 	return &AuditConfig{
-		DatabaseFile:       value.DatabaseFile,
-		S3Buckets:          buckets,
-		BackendKind:        value.BotKind,
-		DeleteDeadline:     deleteDeadline,
-		BackupWorkDir:      workDir,
-		TelegramBotID:      botID,
-		TelegramChatID:     chatID,
-		GDriveRootFolderID: gdriveRootFolderID,
-		GDriveDriveID:      gdriveDriveID,
+		DatabaseFile:   value.DatabaseFile,
+		S3Buckets:      buckets,
+		BackendKind:    value.BotKind,
+		DeleteDeadline: deleteDeadline,
+		BackupWorkDir:  workDir,
+		TelegramBotID:  botID,
+		TelegramChatID: chatID,
+		GDriveDriveID:  gdriveDriveID,
 	}, nil
 }
 
-func parseGDriveAuditIdentity(raw json.RawMessage) (string, string) {
+func parseGDriveAuditIdentity(raw json.RawMessage) string {
 	if len(raw) == 0 {
-		return "", ""
+		return ""
 	}
 	var gdConfig struct {
-		RootFolderID string `json:"root_folder_id"`
-		DriveID      string `json:"drive_id"`
+		DriveID string `json:"drive_id"`
 	}
 	if err := json.Unmarshal(raw, &gdConfig); err != nil {
-		return "", ""
+		return ""
 	}
-	return strings.TrimSpace(gdConfig.RootFolderID), strings.TrimSpace(gdConfig.DriveID)
+	return strings.TrimSpace(gdConfig.DriveID)
 }
 
 func parseTelegramAuditIdentity(raw json.RawMessage) (int64, int64) {

@@ -135,8 +135,7 @@ bucket ACL：
 
 1. 在 Google Cloud Console 启用 Google Drive API，创建 OAuth 2.0 Desktop Client，并将
    OAuth Consent Screen 切为 `In Production`（`Testing` 模式下 Refresh Token 仅 7 天有效）。
-2. 运行内置辅助命令完成 PKCE 授权并创建归属当前应用的根目录（`drive.file` 权限下应用只能
-   写入由自身创建的目录）：
+2. 运行内置辅助命令完成 PKCE 授权并生成配置片段：
 
 ```bash
 ./tgfile gdrive auth \
@@ -156,8 +155,8 @@ bucket ACL：
     "client_id": "xxxx.apps.googleusercontent.com",
     "client_secret": "GOCSPX-xxxx",
     "refresh_token": "1//xxxx",
-    "root_folder_id": "1AbCdEfGhIjKlMnOpQrStUvWxYz",
-    "block_size": 134217728,
+    "root_folder_name": "tgfile-blocks",
+    "block_size": 536870912,
     "chunk_size": 8388608,
     "upload_concurrency": 4,
     "delete_concurrency": 4,
@@ -169,7 +168,7 @@ bucket ACL：
 **Service Account（Google Workspace Shared Drive / Domain-Wide Delegation）：**
 
 独立 Service Account 默认无个人 Drive 存储空间，必须配合共享云端硬盘（`drive_id` +
-`root_folder_id`）或域范围委派（`subject`）使用：
+`root_folder_name`）或域范围委派（`subject`）使用：
 
 ```json
 {
@@ -179,18 +178,22 @@ bucket ACL：
     "service_account_file": "/config/gdrive-sa.json",
     "subject": "",
     "drive_id": "0Axxxxxxxxxx",
-    "root_folder_id": "1AbCdEfGhIjKlMnOpQrStUvWxYz",
-    "block_size": 134217728
+    "root_folder_name": "tgfile-blocks",
+    "block_size": 536870912
   }
 }
 ```
 
 关键参数约束：
 
-- `block_size`：缺省 `134217728`（128 MiB），范围 `1`～`5 GiB`；
+- `root_folder_name`：根目录名称（禁止手动填写 `root_folder_id`）。服务首次启动时自动查找或
+  创建该目录并写入警示 `README.md`，同时将解析出的目录 ID 持久化到 SQLite `app_config_tab`；
+  后续启动若目录缺失、被移入回收站或目录 ID 与数据库记录不一致会拒绝启动，如需重建数据请先
+  删除/重置 SQLite 数据库；
+- `block_size`：缺省 `536870912`（512 MiB），范围 `1`～`5 GiB`；
 - `chunk_size`：Resumable Upload 分片大小，缺省 `8388608`（8 MiB），须为 `256 KiB` 整数倍且不超过 `256 MiB`；
 - `upload_concurrency`（1～32，默认 4）、`delete_concurrency`（1～16，默认 4）、`delete_batch_size`（1～100，默认 20）；
-- 上传分块会自动按一级十六进制子目录（`00`～`ff`）分散存放在 `root_folder_id` 下，并兼容早期直接平铺在 `root_folder_id` 下的分块；请勿手动删除 `root_folder_id` 或其分桶子目录；
+- 上传分块会自动按一级十六进制子目录（`00`～`ff`）分散存放在根目录下，并兼容早期直接平铺在根目录下的分块；请勿手动删除或重命名根目录及其分桶子目录；
 - Google 单账号每 24 小时滚动上传上限为 750 GB；使用 `drive.file` 时不要删除对应的 GCP OAuth Client ID。
 
 ## 4. WebDAV

@@ -28,7 +28,7 @@ const (
 	defaultAPIBaseURL    = "https://www.googleapis.com/drive/v3"
 	defaultUploadBaseURL = "https://www.googleapis.com/upload/drive/v3"
 
-	DefaultBlockSize         int64 = 128 * 1024 * 1024
+	DefaultBlockSize         int64 = 512 * 1024 * 1024
 	maxBlockSize             int64 = 5 * 1024 * 1024 * 1024
 	chunkSizeGranularity     int64 = 256 * 1024
 	defaultChunkSize         int64 = 8 * 1024 * 1024
@@ -42,6 +42,7 @@ const (
 	defaultDeleteTimeout           = 60 * time.Second
 	maxDeleteReferenceSize         = 1024
 	maxDriveIDLength               = 256
+	maxRootFolderNameLength        = 255
 	maxServiceAccountBytes         = 1024 * 1024
 )
 
@@ -53,7 +54,7 @@ var (
 		"gdrive service_account requires exactly one of service_account_file or service_account_json",
 	)
 	errInvalidServiceAccount = errors.New("invalid gdrive service account credentials")
-	errInvalidRootFolderID   = errors.New("gdrive root_folder_id is invalid")
+	errInvalidRootFolderName = errors.New("gdrive root_folder_name is invalid")
 	errInvalidDriveID        = errors.New("gdrive drive_id is invalid")
 	errInvalidBlockSize      = errors.New("gdrive block_size is out of range")
 	errInvalidChunkSize      = errors.New("gdrive chunk_size must be a positive multiple of 256 KiB")
@@ -70,7 +71,7 @@ type config struct {
 	ServiceAccountFile string `json:"service_account_file"`
 	ServiceAccountJSON string `json:"service_account_json"`
 	Subject            string `json:"subject"`
-	RootFolderID       string `json:"root_folder_id"`
+	RootFolderName     string `json:"root_folder_name"`
 	DriveID            string `json:"drive_id"`
 	BlockSize          int64  `json:"block_size"`
 	ChunkSize          int64  `json:"chunk_size"`
@@ -93,7 +94,7 @@ type parsedConfig struct {
 	saEmail           string
 	saPrivateKey      *rsa.PrivateKey
 	saSubject         string
-	rootFolderID      string
+	rootFolderName    string
 	driveID           string
 	blockSize         int64
 	chunkSize         int64
@@ -125,12 +126,12 @@ func parseAndValidateConfig(args any) (*parsedConfig, error) {
 		return nil, err
 	}
 	result := &parsedConfig{
-		authType:     strings.TrimSpace(cfg.AuthType),
-		rootFolderID: strings.TrimSpace(cfg.RootFolderID),
-		driveID:      strings.TrimSpace(cfg.DriveID),
+		authType:       strings.TrimSpace(cfg.AuthType),
+		rootFolderName: strings.TrimSpace(cfg.RootFolderName),
+		driveID:        strings.TrimSpace(cfg.DriveID),
 	}
-	if !isValidDriveID(result.rootFolderID) {
-		return nil, errInvalidRootFolderID
+	if !IsValidFolderName(result.rootFolderName) {
+		return nil, errInvalidRootFolderName
 	}
 	if result.driveID != "" && !isValidDriveID(result.driveID) {
 		return nil, errInvalidDriveID
@@ -318,6 +319,23 @@ func parseRSAPrivateKeyPEM(pemBytes []byte) (*rsa.PrivateKey, error) {
 		return nil, errInvalidServiceAccount
 	}
 	return rsaKey, nil
+}
+
+// IsValidFolderName reports whether name is a safe Google Drive root folder name.
+func IsValidFolderName(name string) bool {
+	if name == "" || len(name) > maxRootFolderNameLength || strings.TrimSpace(name) != name {
+		return false
+	}
+	if name == "." || name == ".." {
+		return false
+	}
+	for index := range len(name) {
+		ch := name[index]
+		if ch < 0x20 || ch == 0x7f || ch == '/' || ch == '\\' || ch == '\'' || ch == '"' {
+			return false
+		}
+	}
+	return true
 }
 
 // IsValidID reports whether id matches the allowed Google Drive identifier alphabet.

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/xxxsen/tgfile/blockio/gdrive"
+	"github.com/xxxsen/tgfile/entity"
 )
 
 func readBackupAudit(
@@ -287,7 +288,11 @@ func readGDriveBackupDeleteRefTargets(
 	report *AuditReport,
 	options AuditOptions,
 ) error {
-	if options.GDriveRootFolderID == "" {
+	rootFolderID, found, err := readPersistedGDriveRootFolderID(ctx, database, options.GDriveDriveID)
+	if err != nil {
+		return err
+	}
+	if !found {
 		return nil
 	}
 	rows, err := database.QueryContext(
@@ -313,7 +318,8 @@ WHERE backend_kind = 'gdrive' AND delete_state IN ('live', 'pending', 'deleting'
 		if len(raw) > 1024 ||
 			decodeBackupDeleteReference(raw, &reference) != nil ||
 			reference.Version != 1 ||
-			reference.RootFolderID != options.GDriveRootFolderID ||
+			!gdrive.IsValidID(reference.RootFolderID) ||
+			reference.RootFolderID != rootFolderID ||
 			reference.DriveID != options.GDriveDriveID ||
 			!gdrive.IsValidID(reference.FileID) {
 			report.BackupDeleteRefTargetMismatch++
@@ -323,6 +329,47 @@ WHERE backend_kind = 'gdrive' AND delete_state IN ('live', 'pending', 'deleting'
 		return fmt.Errorf("iterate gdrive backup deletion references: %w", err)
 	}
 	return nil
+}
+
+func readPersistedGDriveRootFolderID(
+	ctx context.Context,
+	database *sql.DB,
+	expectedDriveID string,
+) (string, bool, error) {
+	var tableExists int
+	if err := database.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'app_config_tab'`,
+	).Scan(&tableExists); err != nil {
+		return "", false, fmt.Errorf("check app_config_tab existence: %w", err)
+	}
+	if tableExists == 0 {
+		return "", false, nil
+	}
+	var raw string
+	err := database.QueryRowContext(
+		ctx,
+		`SELECT config_value FROM app_config_tab WHERE config_key = ?`,
+		entity.AppConfigKeyGDriveRoot,
+	).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("read persisted gdrive root config: %w", err)
+	}
+	return parsePersistedGDriveRootFolderID(raw, expectedDriveID), true, nil
+}
+
+func parsePersistedGDriveRootFolderID(raw, expectedDriveID string) string {
+	var persisted entity.GDriveRootAppConfig
+	if err := decodeBackupDeleteReference(raw, &persisted); err != nil {
+		return ""
+	}
+	if !gdrive.IsValidID(persisted.RootFolderID) || persisted.DriveID != expectedDriveID {
+		return ""
+	}
+	return persisted.RootFolderID
 }
 
 func decodeBackupDeleteReference(raw string, output any) error {

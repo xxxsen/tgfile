@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/xxxsen/tgfile/blockio"
+	"github.com/xxxsen/tgfile/entity"
 )
 
 type mockDriveFile struct {
@@ -45,6 +46,7 @@ type mockDriveFile struct {
 
 type mockUploadSession struct {
 	name     string
+	mimeType string
 	parents  []string
 	buf      []byte
 	complete bool
@@ -80,17 +82,31 @@ type mockDriveServer struct {
 
 func newMockDriveServer(t *testing.T, rootFolderID, driveID string) *mockDriveServer {
 	t.Helper()
+	files := make(map[string]*mockDriveFile)
+	rootParent := "root"
+	if driveID != "" {
+		rootParent = driveID
+		files[driveID] = &mockDriveFile{
+			id:       driveID,
+			name:     "shared-drive-root",
+			mimeType: folderMIMEType,
+			driveID:  driveID,
+		}
+	}
+	if rootFolderID != "" {
+		files[rootFolderID] = &mockDriveFile{
+			id:          rootFolderID,
+			name:        "tgfile-blocks",
+			mimeType:    folderMIMEType,
+			parents:     []string{rootParent},
+			driveID:     driveID,
+			createdTime: "2026-01-01T00:00:00Z",
+		}
+	}
 	m := &mockDriveServer{
 		expectedToken: "access-token-1",
 		validTokens:   map[string]bool{"access-token-1": true},
-		files: map[string]*mockDriveFile{
-			rootFolderID: {
-				id:       rootFolderID,
-				name:     "tgfile-blocks",
-				mimeType: folderMIMEType,
-				driveID:  driveID,
-			},
-		},
+		files:         files,
 		sessions:      make(map[string]*mockUploadSession),
 		chunkAttempts: make(map[string]int),
 	}
@@ -174,10 +190,14 @@ func (m *mockDriveServer) handleUploadInitiate(w http.ResponseWriter, r *http.Re
 		}
 	}
 	var meta struct {
-		Name    string   `json:"name"`
-		Parents []string `json:"parents"`
+		Name     string   `json:"name"`
+		MimeType string   `json:"mimeType"`
+		Parents  []string `json:"parents"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&meta)
+	if meta.MimeType == "" {
+		meta.MimeType = "application/octet-stream"
+	}
 	m.mu.Lock()
 	for _, parentID := range meta.Parents {
 		parent, ok := m.files[parentID]
@@ -191,8 +211,9 @@ func (m *mockDriveServer) handleUploadInitiate(w http.ResponseWriter, r *http.Re
 	m.nextID++
 	sessionID := fmt.Sprintf("sess-%d", m.nextID)
 	m.sessions[sessionID] = &mockUploadSession{
-		name:    meta.Name,
-		parents: meta.Parents,
+		name:     meta.Name,
+		mimeType: meta.MimeType,
+		parents:  meta.Parents,
 	}
 	m.mu.Unlock()
 	w.Header().Set("Location", m.uploadBaseURL()+"/sessions/"+sessionID)
@@ -256,9 +277,9 @@ func (m *mockDriveServer) handleListFiles(w http.ResponseWriter, r *http.Request
 		}
 		return strings.Compare(a.id, b.id)
 	})
-	items := make([]shardFolderItem, 0, len(matched))
+	items := make([]driveFolderItem, 0, len(matched))
 	for _, f := range matched {
-		items = append(items, shardFolderItem{ID: f.id, Name: f.name})
+		items = append(items, driveFolderItem{ID: f.id, Name: f.name, DriveID: f.driveID})
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"files": items})
@@ -289,24 +310,29 @@ func (m *mockDriveServer) handleCreateFolder(w http.ResponseWriter, r *http.Requ
 	_ = json.NewDecoder(r.Body).Decode(&payload)
 
 	m.mu.Lock()
+	parents := payload.Parents
 	var inheritedDriveID string
-	for _, parentID := range payload.Parents {
-		parent, ok := m.files[parentID]
-		if !ok || parent.trashed || parent.mimeType != folderMIMEType {
-			m.mu.Unlock()
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"error":{"code":404,"errors":[{"reason":"notFound"}]}}`))
-			return
+	if len(parents) == 0 {
+		parents = []string{"root"}
+	} else {
+		for _, parentID := range parents {
+			parent, ok := m.files[parentID]
+			if !ok || parent.trashed || parent.mimeType != folderMIMEType {
+				m.mu.Unlock()
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"code":404,"errors":[{"reason":"notFound"}]}}`))
+				return
+			}
+			inheritedDriveID = parent.driveID
 		}
-		inheritedDriveID = parent.driveID
 	}
 	m.nextID++
-	folderID := fmt.Sprintf("folder_shard_%d", m.nextID)
+	folderID := fmt.Sprintf("folder_%d", m.nextID)
 	m.files[folderID] = &mockDriveFile{
 		id:          folderID,
 		name:        payload.Name,
 		mimeType:    payload.MimeType,
-		parents:     payload.Parents,
+		parents:     parents,
 		driveID:     inheritedDriveID,
 		createdTime: time.Now().UTC().Format(time.RFC3339Nano),
 	}
@@ -450,7 +476,7 @@ func (m *mockDriveServer) handleUploadSession(w http.ResponseWriter, r *http.Req
 	m.files[fileID] = &mockDriveFile{
 		id:          fileID,
 		name:        sess.name,
-		mimeType:    "application/octet-stream",
+		mimeType:    sess.mimeType,
 		parents:     sess.parents,
 		createdTime: created,
 		data:        append([]byte(nil), sess.buf...),
@@ -582,15 +608,15 @@ func TestConfigValidationAndPureCreate(t *testing.T) {
 	saPKCS1, _ := generateTestServiceAccountJSON(t, true)
 
 	backend, err := blockio.Create("gdrive", map[string]any{
-		"auth_type":      "oauth2",
-		"client_id":      "cid",
-		"client_secret":  "csec",
-		"refresh_token":  "rtok",
-		"root_folder_id": "folder_123",
+		"auth_type":        "oauth2",
+		"client_id":        "cid",
+		"client_secret":    "csec",
+		"refresh_token":    "rtok",
+		"root_folder_name": "tgfile-blocks",
 	})
 	require.NoError(t, err)
 	require.Equal(t, "gdrive", backend.Name())
-	require.Equal(t, int64(128*1024*1024), backend.MaxFileSize())
+	require.Equal(t, int64(512*1024*1024), backend.MaxFileSize())
 	require.Equal(t, DefaultBlockSize, backend.MaxFileSize())
 	policy := blockio.ResolveDeletePolicy(backend)
 	require.Zero(t, policy.Deadline)
@@ -607,7 +633,7 @@ func TestConfigValidationAndPureCreate(t *testing.T) {
 		{
 			"auth_type":            "service_account",
 			"service_account_file": saFile,
-			"root_folder_id":       "folder_123",
+			"root_folder_name":     "tgfile-blocks",
 			"drive_id":             "0Adrive_id",
 			"block_size":           256 * 1024 * 1024,
 			"chunk_size":           512 * 1024,
@@ -619,7 +645,7 @@ func TestConfigValidationAndPureCreate(t *testing.T) {
 			"auth_type":            "service_account",
 			"service_account_json": saPKCS1,
 			"subject":              "user@example.com",
-			"root_folder_id":       "folder_123",
+			"root_folder_name":     "tgfile-blocks",
 		},
 	} {
 		created, createErr := blockio.Create("gdrive", validCfg)
@@ -631,19 +657,21 @@ func TestConfigValidationAndPureCreate(t *testing.T) {
 		name string
 		cfg  map[string]any
 	}{
-		{"unknown field", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "root_folder_id": "f", "extra": 1}},
-		{"bad auth_type", map[string]any{"auth_type": "api_key", "root_folder_id": "f"}},
-		{"missing oauth2 fields", map[string]any{"auth_type": "oauth2", "client_id": "a", "root_folder_id": "f"}},
-		{"mixed auth fields", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "subject": "u@e", "root_folder_id": "f"}},
-		{"sa missing key", map[string]any{"auth_type": "service_account", "root_folder_id": "f"}},
-		{"sa both file and json", map[string]any{"auth_type": "service_account", "service_account_file": saFile, "service_account_json": saJSON, "root_folder_id": "f"}},
-		{"sa malformed pem", map[string]any{"auth_type": "service_account", "service_account_json": `{"type":"service_account","client_email":"a@b","private_key":"not-pem"}`, "root_folder_id": "f"}},
-		{"invalid folder id", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "root_folder_id": "../evil"}},
-		{"invalid drive id", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "root_folder_id": "f", "drive_id": "bad/id"}},
-		{"negative block size", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "root_folder_id": "f", "block_size": -1}},
-		{"chunk not multiple of 256k", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "root_folder_id": "f", "chunk_size": 300000}},
-		{"bad upload concurrency", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "root_folder_id": "f", "upload_concurrency": 99}},
-		{"bad delete batch", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "root_folder_id": "f", "delete_batch_size": 101}},
+		{"unknown field", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "root_folder_name": "f", "extra": 1}},
+		{"root_folder_id rejected", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "root_folder_id": "folder_123"}},
+		{"bad auth_type", map[string]any{"auth_type": "api_key", "root_folder_name": "f"}},
+		{"missing oauth2 fields", map[string]any{"auth_type": "oauth2", "client_id": "a", "root_folder_name": "f"}},
+		{"mixed auth fields", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "subject": "u@e", "root_folder_name": "f"}},
+		{"sa missing key", map[string]any{"auth_type": "service_account", "root_folder_name": "f"}},
+		{"sa both file and json", map[string]any{"auth_type": "service_account", "service_account_file": saFile, "service_account_json": saJSON, "root_folder_name": "f"}},
+		{"sa malformed pem", map[string]any{"auth_type": "service_account", "service_account_json": `{"type":"service_account","client_email":"a@b","private_key":"not-pem"}`, "root_folder_name": "f"}},
+		{"invalid folder name slash", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "root_folder_name": "../evil"}},
+		{"invalid folder name quote", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "root_folder_name": "bad'name"}},
+		{"invalid drive id", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "root_folder_name": "f", "drive_id": "bad/id"}},
+		{"negative block size", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "root_folder_name": "f", "block_size": -1}},
+		{"chunk not multiple of 256k", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "root_folder_name": "f", "chunk_size": 300000}},
+		{"bad upload concurrency", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "root_folder_name": "f", "upload_concurrency": 99}},
+		{"bad delete batch", map[string]any{"auth_type": "oauth2", "client_id": "a", "client_secret": "b", "refresh_token": "c", "root_folder_name": "f", "delete_batch_size": 101}},
 	}
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -653,7 +681,37 @@ func TestConfigValidationAndPureCreate(t *testing.T) {
 	}
 }
 
-func TestServiceAccountJWTVerificationAndInitChecks(t *testing.T) {
+type memoryAppConfigStore struct {
+	mu   sync.Mutex
+	data map[string][]byte
+}
+
+func newMemoryAppConfigStore() *memoryAppConfigStore {
+	return &memoryAppConfigStore{data: make(map[string][]byte)}
+}
+
+func (s *memoryAppConfigStore) Get(_ context.Context, key string, out any) (bool, error) {
+	s.mu.Lock()
+	raw, ok := s.data[key]
+	s.mu.Unlock()
+	if !ok {
+		return false, nil
+	}
+	return true, json.Unmarshal(raw, out)
+}
+
+func (s *memoryAppConfigStore) Set(_ context.Context, key string, value any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.data[key] = raw
+	s.mu.Unlock()
+	return nil
+}
+
+func TestServiceAccountJWTVerificationAndAppConfigRootBinding(t *testing.T) {
 	saJSON, pubKey := generateTestServiceAccountJSON(t, false)
 	mock := newMockDriveServer(t, "folder_root", "drive_shared_1")
 	var verifiedJWT atomic.Bool
@@ -682,55 +740,147 @@ func TestServiceAccountJWTVerificationAndInitChecks(t *testing.T) {
 		return http.StatusOK, map[string]any{"access_token": "access-token-1", "expires_in": 3600}
 	}
 
+	store := newMemoryAppConfigStore()
 	impl, err := newUninit(map[string]any{
 		"auth_type":            "service_account",
 		"service_account_json": saJSON,
 		"subject":              "impersonated@example.com",
-		"root_folder_id":       "folder_root",
+		"root_folder_name":     "tgfile-blocks",
 		"drive_id":             "drive_shared_1",
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
+	blockio.BindAppConfigStore(impl, store)
 	require.NoError(t, impl.Init(t.Context()))
 	require.True(t, verifiedJWT.Load())
 	mock.onTokenRequest = nil
 
-	// Init fails on trashed folder or drive mismatch.
+	var persisted entity.GDriveRootAppConfig
+	exists, err := store.Get(t.Context(), entity.AppConfigKeyGDriveRoot, &persisted)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, "folder_root", persisted.RootFolderID)
+	require.Equal(t, "tgfile-blocks", persisted.RootFolderName)
+	require.Equal(t, "drive_shared_1", persisted.DriveID)
+	// Existing folder reuse must not create duplicate folders or README.md.
+	require.Zero(t, mock.createCalls.Load())
+	mock.mu.Lock()
+	for _, f := range mock.files {
+		require.NotEqual(t, rootReadmeFilename, f.name)
+	}
+	mock.mu.Unlock()
+
+	// Restart with same persisted root folder succeeds.
+	restartOK, err := newUninit(map[string]any{
+		"auth_type":            "service_account",
+		"service_account_json": saJSON,
+		"root_folder_name":     "tgfile-blocks",
+		"drive_id":             "drive_shared_1",
+	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
+	require.NoError(t, err)
+	blockio.BindAppConfigStore(restartOK, store)
+	require.NoError(t, restartOK.Init(t.Context()))
+
+	// If folder is trashed while app_config_tab already binds to it, Init fails WITHOUT creating a new folder.
+	beforeCreate := mock.createCalls.Load()
 	mock.mu.Lock()
 	mock.files["folder_root"].trashed = true
 	mock.mu.Unlock()
 	trashedImpl, err := newUninit(map[string]any{
 		"auth_type":            "service_account",
 		"service_account_json": saJSON,
-		"root_folder_id":       "folder_root",
+		"root_folder_name":     "tgfile-blocks",
 		"drive_id":             "drive_shared_1",
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
-	require.ErrorIs(t, trashedImpl.Init(t.Context()), errInvalidRootFolder)
+	blockio.BindAppConfigStore(trashedImpl, store)
+	require.ErrorIs(t, trashedImpl.Init(t.Context()), errRootFolderMissing)
+	require.Equal(t, beforeCreate, mock.createCalls.Load())
 
+	// If a different folder with the same name exists while app_config_tab binds to old ID, Init fails with mismatch.
 	mock.mu.Lock()
-	mock.files["folder_root"].trashed = false
-	mock.files["folder_root"].driveID = "other_drive"
+	mock.files["different_folder_id"] = &mockDriveFile{
+		id:          "different_folder_id",
+		name:        "tgfile-blocks",
+		mimeType:    folderMIMEType,
+		parents:     []string{"drive_shared_1"},
+		driveID:     "drive_shared_1",
+		createdTime: "2026-02-01T00:00:00Z",
+	}
 	mock.mu.Unlock()
 	mismatchImpl, err := newUninit(map[string]any{
 		"auth_type":            "service_account",
 		"service_account_json": saJSON,
-		"root_folder_id":       "folder_root",
+		"root_folder_name":     "tgfile-blocks",
 		"drive_id":             "drive_shared_1",
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
-	require.ErrorIs(t, mismatchImpl.Init(t.Context()), errInvalidRootFolder)
+	blockio.BindAppConfigStore(mismatchImpl, store)
+	require.ErrorIs(t, mismatchImpl.Init(t.Context()), errRootFolderIDMismatch)
+
+	// Changing root_folder_name without resetting app_config_tab also fails with mismatch.
+	renamedCfgImpl, err := newUninit(map[string]any{
+		"auth_type":            "service_account",
+		"service_account_json": saJSON,
+		"root_folder_name":     "other-folder-name",
+		"drive_id":             "drive_shared_1",
+	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
+	require.NoError(t, err)
+	blockio.BindAppConfigStore(renamedCfgImpl, store)
+	require.ErrorIs(t, renamedCfgImpl.Init(t.Context()), errRootFolderIDMismatch)
+}
+
+func TestAutoCreateRootFolderWritesReadmeAndPersistsID(t *testing.T) {
+	// Empty Drive (no pre-existing root folder).
+	mock := newMockDriveServer(t, "", "")
+	store := newMemoryAppConfigStore()
+	impl, err := newUninit(map[string]any{
+		"auth_type":        "oauth2",
+		"client_id":        "cid",
+		"client_secret":    "csec",
+		"refresh_token":    "rtok",
+		"root_folder_name": "auto-created-blocks",
+	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
+	require.NoError(t, err)
+	blockio.BindAppConfigStore(impl, store)
+	require.NoError(t, impl.Init(t.Context()))
+
+	var persisted entity.GDriveRootAppConfig
+	exists, err := store.Get(t.Context(), entity.AppConfigKeyGDriveRoot, &persisted)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.NotEmpty(t, persisted.RootFolderID)
+	require.Equal(t, "auto-created-blocks", persisted.RootFolderName)
+
+	// Verify both the root folder and its README.md warning file were created on Drive.
+	mock.mu.Lock()
+	rootFolder := mock.files[persisted.RootFolderID]
+	require.NotNil(t, rootFolder)
+	require.Equal(t, "auto-created-blocks", rootFolder.name)
+	require.Equal(t, folderMIMEType, rootFolder.mimeType)
+	var readme *mockDriveFile
+	for _, f := range mock.files {
+		if f.name == rootReadmeFilename && slices.Contains(f.parents, persisted.RootFolderID) {
+			readme = f
+			break
+		}
+	}
+	mock.mu.Unlock()
+	require.NotNil(t, readme)
+	require.Equal(t, rootReadmeMIMEType, readme.mimeType)
+	require.Contains(t, string(readme.data), "DO NOT DELETE OR RENAME")
+	require.Contains(t, string(readme.data), "app_config_tab")
 }
 
 func TestResumableUploadDownloadAndRangeAcrossChunkBoundaries(t *testing.T) {
 	mock := newMockDriveServer(t, "root_folder", "")
 	impl, err := newUninit(map[string]any{
-		"auth_type":      "oauth2",
-		"client_id":      "cid",
-		"client_secret":  "SUPER_SECRET_CLIENT",
-		"refresh_token":  "SUPER_SECRET_REFRESH",
-		"root_folder_id": "root_folder",
-		"chunk_size":     chunkSizeGranularity,
-		"block_size":     2 * 1024 * 1024,
+		"auth_type":        "oauth2",
+		"client_id":        "cid",
+		"client_secret":    "SUPER_SECRET_CLIENT",
+		"refresh_token":    "SUPER_SECRET_REFRESH",
+		"root_folder_name": "tgfile-blocks",
+		"chunk_size":       chunkSizeGranularity,
+		"block_size":       2 * 1024 * 1024,
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
 	require.NoError(t, impl.Init(t.Context()))
@@ -775,12 +925,12 @@ func TestResumableUploadDownloadAndRangeAcrossChunkBoundaries(t *testing.T) {
 func TestResumableUploadRecoversWithinSameSessionAndCancelsOnPermanentError(t *testing.T) {
 	mock := newMockDriveServer(t, "root_folder", "")
 	impl, err := newUninit(map[string]any{
-		"auth_type":      "oauth2",
-		"client_id":      "cid",
-		"client_secret":  "secret",
-		"refresh_token":  "refresh",
-		"root_folder_id": "root_folder",
-		"chunk_size":     chunkSizeGranularity,
+		"auth_type":        "oauth2",
+		"client_id":        "cid",
+		"client_secret":    "secret",
+		"refresh_token":    "refresh",
+		"root_folder_name": "tgfile-blocks",
+		"chunk_size":       chunkSizeGranularity,
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
 	require.NoError(t, impl.Init(t.Context()))
@@ -829,11 +979,11 @@ func TestDownloadRetriesAuthAndRateLimitAndRejectsRangeMismatch(t *testing.T) {
 	mock := newMockDriveServer(t, "root_folder", "")
 	mock.files["blk_1"] = &mockDriveFile{id: "blk_1", data: []byte("0123456789")}
 	impl, err := newUninit(map[string]any{
-		"auth_type":      "oauth2",
-		"client_id":      "cid",
-		"client_secret":  "SECRET_VALUE_NO_LEAK",
-		"refresh_token":  "REFRESH_VALUE_NO_LEAK",
-		"root_folder_id": "root_folder",
+		"auth_type":        "oauth2",
+		"client_id":        "cid",
+		"client_secret":    "SECRET_VALUE_NO_LEAK",
+		"refresh_token":    "REFRESH_VALUE_NO_LEAK",
+		"root_folder_name": "tgfile-blocks",
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
 	require.NoError(t, impl.Init(t.Context()))
@@ -887,7 +1037,7 @@ func TestDeleteBlocksIdempotencyRateLimitMappingAndStrictValidation(t *testing.T
 		"client_id":          "cid",
 		"client_secret":      "csec",
 		"refresh_token":      "rtok",
-		"root_folder_id":     "root_folder",
+		"root_folder_name":   "tgfile-blocks",
 		"drive_id":           "shared_drive_1",
 		"delete_concurrency": 2,
 		"delete_batch_size":  5,
@@ -952,7 +1102,7 @@ func TestUploadConcurrencyLimitIsEnforced(t *testing.T) {
 		"client_id":          "cid",
 		"client_secret":      "csec",
 		"refresh_token":      "rtok",
-		"root_folder_id":     "root_folder",
+		"root_folder_name":   "tgfile-blocks",
 		"upload_concurrency": 2,
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
@@ -981,7 +1131,7 @@ func TestUploadContextCancellationDuringWait(t *testing.T) {
 		"client_id":          "cid",
 		"client_secret":      "csec",
 		"refresh_token":      "rtok",
-		"root_folder_id":     "root_folder",
+		"root_folder_name":   "tgfile-blocks",
 		"upload_concurrency": 1,
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
@@ -998,17 +1148,24 @@ func TestUploadContextCancellationDuringWait(t *testing.T) {
 func TestRotateIORoundTripWithGDrive(t *testing.T) {
 	mock := newMockDriveServer(t, "root_folder", "")
 	impl, err := newUninit(map[string]any{
-		"auth_type":      "oauth2",
-		"client_id":      "cid",
-		"client_secret":  "csec",
-		"refresh_token":  "rtok",
-		"root_folder_id": "root_folder",
-		"block_size":     1024 * 1024,
+		"auth_type":        "oauth2",
+		"client_id":        "cid",
+		"client_secret":    "csec",
+		"refresh_token":    "rtok",
+		"root_folder_name": "tgfile-blocks",
+		"block_size":       1024 * 1024,
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
+	store := newMemoryAppConfigStore()
 	wrapped := blockio.NewRotateIO(impl, 13)
+	blockio.BindAppConfigStore(wrapped, store)
 	require.NoError(t, blockio.Init(t.Context(), wrapped))
 	require.Zero(t, blockio.ResolveDeletePolicy(wrapped).Deadline)
+	var bound entity.GDriveRootAppConfig
+	boundExists, err := store.Get(t.Context(), entity.AppConfigKeyGDriveRoot, &bound)
+	require.NoError(t, err)
+	require.True(t, boundExists)
+	require.Equal(t, "root_folder", bound.RootFolderID)
 
 	raw := []byte("google-drive-rotated-payload-0123456789")
 	res, err := wrapped.Upload(t.Context(), bytes.NewReader(raw))
@@ -1030,12 +1187,12 @@ func TestRotateIORoundTripWithGDrive(t *testing.T) {
 func TestUploadRejectsPrematureFinalizationOnNonFinalChunk(t *testing.T) {
 	mock := newMockDriveServer(t, "root_folder", "")
 	impl, err := newUninit(map[string]any{
-		"auth_type":      "oauth2",
-		"client_id":      "cid",
-		"client_secret":  "csec",
-		"refresh_token":  "rtok",
-		"root_folder_id": "root_folder",
-		"chunk_size":     chunkSizeGranularity,
+		"auth_type":        "oauth2",
+		"client_id":        "cid",
+		"client_secret":    "csec",
+		"refresh_token":    "rtok",
+		"root_folder_name": "tgfile-blocks",
+		"chunk_size":       chunkSizeGranularity,
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
 	require.NoError(t, impl.Init(t.Context()))
@@ -1052,12 +1209,12 @@ func TestUploadRejectsPrematureFinalizationOnNonFinalChunk(t *testing.T) {
 func TestUploadInitiationRateLimitAndProbeAuthRecovery(t *testing.T) {
 	mock := newMockDriveServer(t, "root_folder", "")
 	impl, err := newUninit(map[string]any{
-		"auth_type":      "oauth2",
-		"client_id":      "cid",
-		"client_secret":  "csec",
-		"refresh_token":  "rtok",
-		"root_folder_id": "root_folder",
-		"chunk_size":     chunkSizeGranularity,
+		"auth_type":        "oauth2",
+		"client_id":        "cid",
+		"client_secret":    "csec",
+		"refresh_token":    "rtok",
+		"root_folder_name": "tgfile-blocks",
+		"chunk_size":       chunkSizeGranularity,
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
 	require.NoError(t, impl.Init(t.Context()))
@@ -1109,11 +1266,11 @@ func TestUploadInitiationRateLimitAndProbeAuthRecovery(t *testing.T) {
 func TestDeleteBlocksTokenOutageAndTimeoutAreRetryable(t *testing.T) {
 	mock := newMockDriveServer(t, "root_folder", "")
 	impl, err := newUninit(map[string]any{
-		"auth_type":      "oauth2",
-		"client_id":      "cid",
-		"client_secret":  "csec",
-		"refresh_token":  "rtok",
-		"root_folder_id": "root_folder",
+		"auth_type":        "oauth2",
+		"client_id":        "cid",
+		"client_secret":    "csec",
+		"refresh_token":    "rtok",
+		"root_folder_name": "tgfile-blocks",
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
 	require.NoError(t, impl.Init(t.Context()))
@@ -1179,11 +1336,11 @@ func TestUploadPlacesBlocksInHexShardSubdirectoriesAndKeepsLegacyFlatCompat(t *t
 	}
 
 	impl, err := newUninit(map[string]any{
-		"auth_type":      "oauth2",
-		"client_id":      "cid",
-		"client_secret":  "csec",
-		"refresh_token":  "rtok",
-		"root_folder_id": "root_folder",
+		"auth_type":        "oauth2",
+		"client_id":        "cid",
+		"client_secret":    "csec",
+		"refresh_token":    "rtok",
+		"root_folder_name": "tgfile-blocks",
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
 	require.NoError(t, impl.Init(t.Context()))
@@ -1273,12 +1430,12 @@ func TestInitPreloadsExistingShardFoldersAndUsesSharedDriveQuery(t *testing.T) {
 	}
 
 	impl, err := newUninit(map[string]any{
-		"auth_type":      "oauth2",
-		"client_id":      "cid",
-		"client_secret":  "csec",
-		"refresh_token":  "rtok",
-		"root_folder_id": "root_folder",
-		"drive_id":       "shared_drive_9",
+		"auth_type":        "oauth2",
+		"client_id":        "cid",
+		"client_secret":    "csec",
+		"refresh_token":    "rtok",
+		"root_folder_name": "tgfile-blocks",
+		"drive_id":         "shared_drive_9",
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
 	require.NoError(t, impl.Init(t.Context()))
@@ -1311,11 +1468,11 @@ func TestResolveShardFolderDeduplicatesConcurrentLookupsAndHandlesLeaderCancel(t
 		return 0, nil, ""
 	}
 	impl, err := newUninit(map[string]any{
-		"auth_type":      "oauth2",
-		"client_id":      "cid",
-		"client_secret":  "csec",
-		"refresh_token":  "rtok",
-		"root_folder_id": "root_folder",
+		"auth_type":        "oauth2",
+		"client_id":        "cid",
+		"client_secret":    "csec",
+		"refresh_token":    "rtok",
+		"root_folder_name": "tgfile-blocks",
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
 	require.NoError(t, impl.Init(t.Context()))
@@ -1387,11 +1544,11 @@ func TestResolveShardFolderDeduplicatesConcurrentLookupsAndHandlesLeaderCancel(t
 func TestUploadRecoversWhenCachedShardFolderDeletedExternally(t *testing.T) {
 	mock := newMockDriveServer(t, "root_folder", "")
 	impl, err := newUninit(map[string]any{
-		"auth_type":      "oauth2",
-		"client_id":      "cid",
-		"client_secret":  "csec",
-		"refresh_token":  "rtok",
-		"root_folder_id": "root_folder",
+		"auth_type":        "oauth2",
+		"client_id":        "cid",
+		"client_secret":    "csec",
+		"refresh_token":    "rtok",
+		"root_folder_name": "tgfile-blocks",
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
 	require.NoError(t, impl.Init(t.Context()))
@@ -1420,11 +1577,11 @@ func TestUploadRecoversWhenCachedShardFolderDeletedExternally(t *testing.T) {
 func TestShardFolderListAndCreateRetryAuthAndRateLimit(t *testing.T) {
 	mock := newMockDriveServer(t, "root_folder", "")
 	impl, err := newUninit(map[string]any{
-		"auth_type":      "oauth2",
-		"client_id":      "cid",
-		"client_secret":  "csec",
-		"refresh_token":  "rtok",
-		"root_folder_id": "root_folder",
+		"auth_type":        "oauth2",
+		"client_id":        "cid",
+		"client_secret":    "csec",
+		"refresh_token":    "rtok",
+		"root_folder_name": "tgfile-blocks",
 	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
 	require.NoError(t, err)
 	require.NoError(t, impl.Init(t.Context()))

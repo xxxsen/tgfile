@@ -19,11 +19,10 @@ import (
 	"github.com/xxxsen/tgfile/blockio/gdrive"
 )
 
-func TestGDriveAuthFlowExchangesCodeAndCreatesRootFolder(t *testing.T) {
+func TestGDriveAuthFlowExchangesCodeAndOutputsRootFolderNameSnippet(t *testing.T) {
 	var (
 		receivedCodeChallenge string
 		receivedCodeVerifier  string
-		createdFolderName     string
 	)
 	mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -43,14 +42,6 @@ func TestGDriveAuthFlowExchangesCodeAndCreatesRootFolder(t *testing.T) {
 				"refresh_token": "fresh-refresh-token",
 				"expires_in":    3600,
 			})
-		case "/drive/v3/files":
-			require.Equal(t, "Bearer fresh-access-token", r.Header.Get("Authorization"))
-			var payload map[string]any
-			require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
-			createdFolderName, _ = payload["name"].(string)
-			require.Equal(t, "application/vnd.google-apps.folder", payload["mimeType"])
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": "folder_created_999"})
 		default:
 			http.NotFound(w, r)
 		}
@@ -66,7 +57,6 @@ func TestGDriveAuthFlowExchangesCodeAndCreatesRootFolder(t *testing.T) {
 		scope:        gdrive.DefaultDriveFileScope,
 		timeout:      10 * time.Second,
 		tokenURL:     mockGoogle.URL + "/token",
-		apiBaseURL:   mockGoogle.URL + "/drive/v3",
 		httpClient:   mockGoogle.Client(),
 		onAuthURL: func(authURL, redirectURI string) {
 			go func() {
@@ -78,7 +68,7 @@ func TestGDriveAuthFlowExchangesCodeAndCreatesRootFolder(t *testing.T) {
 				receivedCodeChallenge = query.Get("code_challenge")
 				state := query.Get("state")
 
-				// First send a mismatched CSRF state (both with code and with error); callback must reject and keep waiting.
+				// First send mismatched CSRF state (both with code and with error); callback must ignore and keep waiting.
 				for _, badQuery := range []string{"?state=wrong&code=bad", "?state=wrong&error=access_denied"} {
 					if badReq, reqErr := http.NewRequestWithContext(
 						t.Context(),
@@ -106,21 +96,17 @@ func TestGDriveAuthFlowExchangesCodeAndCreatesRootFolder(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	require.Equal(t, "my-tgfile-blocks", createdFolderName)
 
 	sum := sha256.Sum256([]byte(receivedCodeVerifier))
 	require.Equal(t, base64.RawURLEncoding.EncodeToString(sum[:]), receivedCodeChallenge)
 
-	var output struct {
-		BotKind   string         `json:"bot_kind"`
-		BotConfig map[string]any `json:"bot_config"`
-	}
+	var output gdriveBotConfigSnippet
 	require.NoError(t, json.Unmarshal(stdout.Bytes(), &output))
 	require.Equal(t, "gdrive", output.BotKind)
-	require.Equal(t, "oauth2", output.BotConfig["auth_type"])
-	require.Equal(t, "fresh-refresh-token", output.BotConfig["refresh_token"])
-	require.Equal(t, "folder_created_999", output.BotConfig["root_folder_id"])
-	require.Equal(t, float64(gdrive.DefaultBlockSize), output.BotConfig["block_size"])
+	require.Equal(t, "oauth2", output.BotConfig.AuthType)
+	require.Equal(t, "fresh-refresh-token", output.BotConfig.RefreshToken)
+	require.Equal(t, "my-tgfile-blocks", output.BotConfig.RootFolderName)
+	require.Equal(t, gdrive.DefaultBlockSize, output.BotConfig.BlockSize)
 }
 
 func TestGDriveAuthCLIValidationAndCheckConfigNoSideEffects(t *testing.T) {
@@ -141,10 +127,10 @@ func TestGDriveAuthCLIValidationAndCheckConfigNoSideEffects(t *testing.T) {
 		"auth",
 		"--client-id=cid",
 		"--client-secret=csec",
-		"--folder-id=../invalid",
+		"--folder-name=../invalid",
 	)
 	require.Equal(t, 2, code)
-	require.Contains(t, stderr, "folder-id")
+	require.Contains(t, stderr, "folder-name")
 
 	directory := t.TempDir()
 	databaseFile := filepath.Join(directory, "must-not-be-created.db")
@@ -158,7 +144,7 @@ func TestGDriveAuthCLIValidationAndCheckConfigNoSideEffects(t *testing.T) {
 			"client_id":"cid",
 			"client_secret":"`+secret+`",
 			"refresh_token":"rtok",
-			"root_folder_id":"folder_123"
+			"root_folder_name":"tgfile-blocks"
 		},
 		"s3":{
 			"enable":true,
@@ -172,65 +158,4 @@ func TestGDriveAuthCLIValidationAndCheckConfigNoSideEffects(t *testing.T) {
 	require.Empty(t, stderr)
 	require.NoFileExists(t, databaseFile)
 	require.NotContains(t, stdout+stderr, secret)
-}
-
-func TestGDriveAuthFlowWithExistingFolderIDSkipsCreation(t *testing.T) {
-	var createFolderCalled bool
-	mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/token":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"access_token":  "tok-access",
-				"refresh_token": "tok-refresh",
-				"expires_in":    3600,
-			})
-		case "/drive/v3/files":
-			createFolderCalled = true
-			w.WriteHeader(http.StatusInternalServerError)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer mockGoogle.Close()
-
-	var stdout, stderr bytes.Buffer
-	err := runGDriveAuthFlow(t.Context(), &stdout, &stderr, &gdriveAuthOptions{
-		clientID:     "cid",
-		clientSecret: "csec",
-		folderID:     "existing_folder_42",
-		listenAddr:   "127.0.0.1:0",
-		scope:        gdrive.DefaultDriveFileScope,
-		timeout:      10 * time.Second,
-		tokenURL:     mockGoogle.URL + "/token",
-		apiBaseURL:   mockGoogle.URL + "/drive/v3",
-		httpClient:   mockGoogle.Client(),
-		onAuthURL: func(authURL, redirectURI string) {
-			go func() {
-				parsed, parseErr := url.Parse(authURL)
-				if parseErr != nil {
-					return
-				}
-				state := parsed.Query().Get("state")
-				if req, reqErr := http.NewRequestWithContext(
-					t.Context(),
-					http.MethodGet,
-					redirectURI+"?state="+url.QueryEscape(state)+"&code=ok-code",
-					nil,
-				); reqErr == nil {
-					if resp, doErr := http.DefaultClient.Do(req); doErr == nil {
-						_ = resp.Body.Close()
-					}
-				}
-			}()
-		},
-	})
-	require.NoError(t, err)
-	require.False(t, createFolderCalled)
-
-	var output struct {
-		BotConfig map[string]any `json:"bot_config"`
-	}
-	require.NoError(t, json.Unmarshal(stdout.Bytes(), &output))
-	require.Equal(t, "existing_folder_42", output.BotConfig["root_folder_id"])
 }

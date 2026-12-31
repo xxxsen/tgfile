@@ -38,12 +38,10 @@ type gdriveAuthOptions struct {
 	clientID     string
 	clientSecret string
 	folderName   string
-	folderID     string
 	listenAddr   string
 	scope        string
 	timeout      time.Duration
 	tokenURL     string
-	apiBaseURL   string
 	httpClient   *http.Client
 	onAuthURL    func(authURL, redirectURI string)
 }
@@ -65,7 +63,7 @@ func newGDriveAuthCommand(ctx context.Context) *cobra.Command {
 	var opts gdriveAuthOptions
 	command := &cobra.Command{
 		Use:   "auth",
-		Short: "Run OAuth2 loopback authorization and create a dedicated Drive root folder",
+		Short: "Run OAuth2 loopback authorization and print a gdrive bot_config snippet",
 		Args:  noPositionalArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			opts.clientID = resolveFlagOrEnv(opts.clientID, "TGFILE_GDRIVE_CLIENT_ID")
@@ -82,21 +80,21 @@ func newGDriveAuthCommand(ctx context.Context) *cobra.Command {
 			if opts.timeout <= 0 {
 				return usageError("--timeout must be positive")
 			}
-			opts.folderID = strings.TrimSpace(opts.folderID)
 			opts.folderName = strings.TrimSpace(opts.folderName)
-			if opts.folderID != "" && !gdrive.IsValidID(opts.folderID) {
-				return usageError("--folder-id is not a valid Google Drive ID")
-			}
-			if opts.folderID == "" && opts.folderName == "" {
-				return usageError("--folder-name must not be empty when --folder-id is not set")
+			if !gdrive.IsValidFolderName(opts.folderName) {
+				return usageError("--folder-name is not a valid Google Drive folder name")
 			}
 			return runGDriveAuthFlow(ctx, cmd.OutOrStdout(), cmd.ErrOrStderr(), &opts)
 		},
 	}
 	command.Flags().StringVar(&opts.clientID, "client-id", "", "Google OAuth2 client ID")
 	command.Flags().StringVar(&opts.clientSecret, "client-secret", "", "Google OAuth2 client secret")
-	command.Flags().StringVar(&opts.folderName, "folder-name", defaultGDriveAuthFolderName, "root folder name to create")
-	command.Flags().StringVar(&opts.folderID, "folder-id", "", "existing app-owned root folder ID (skip folder creation)")
+	command.Flags().StringVar(
+		&opts.folderName,
+		"folder-name",
+		defaultGDriveAuthFolderName,
+		"root folder name to write into bot_config (auto-created on server startup)",
+	)
 	command.Flags().StringVar(&opts.listenAddr, "listen", defaultGDriveAuthListen, "loopback callback address")
 	command.Flags().StringVar(&opts.scope, "scope", gdrive.DefaultDriveFileScope, "OAuth2 scope")
 	command.Flags().DurationVar(&opts.timeout, "timeout", defaultGDriveAuthTimeout, "authorization wait timeout")
@@ -169,22 +167,13 @@ func runGDriveAuthFlow(ctx context.Context, stdout, stderr io.Writer, opts *gdri
 	if strings.TrimSpace(tokens.RefreshToken) == "" {
 		return errGDriveAuthRefreshMissing
 	}
-
-	rootFolderID := strings.TrimSpace(opts.folderID)
-	if rootFolderID == "" {
-		rootFolderID, err = gdrive.CreateFolder(
-			authCtx,
-			opts.httpClient,
-			opts.apiBaseURL,
-			tokens.AccessToken,
-			strings.TrimSpace(opts.folderName),
-			"",
-		)
-		if err != nil {
-			return fmt.Errorf("create Google Drive root folder: %w", err)
-		}
-	}
-	return writeGDriveBotConfigSnippet(stdout, opts.clientID, opts.clientSecret, tokens.RefreshToken, rootFolderID)
+	return writeGDriveBotConfigSnippet(
+		stdout,
+		opts.clientID,
+		opts.clientSecret,
+		tokens.RefreshToken,
+		strings.TrimSpace(opts.folderName),
+	)
 }
 
 func waitForOAuth2Callback(
@@ -274,16 +263,30 @@ func randomURLToken(byteLen int) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
-func writeGDriveBotConfigSnippet(stdout io.Writer, clientID, clientSecret, refreshToken, rootFolderID string) error {
-	snippet := map[string]any{
-		"bot_kind": "gdrive",
-		"bot_config": map[string]any{
-			"auth_type":      gdrive.AuthTypeOAuth2,
-			"client_id":      clientID,
-			"client_secret":  clientSecret,
-			"refresh_token":  refreshToken,
-			"root_folder_id": rootFolderID,
-			"block_size":     gdrive.DefaultBlockSize,
+type gdriveBotConfigSnippet struct {
+	BotKind   string                     `json:"bot_kind"`
+	BotConfig gdriveOAuth2ConfigTemplate `json:"bot_config"`
+}
+
+type gdriveOAuth2ConfigTemplate struct {
+	AuthType       string `json:"auth_type"`
+	ClientID       string `json:"client_id"`
+	ClientSecret   string `json:"client_secret"`
+	RefreshToken   string `json:"refresh_token"`
+	RootFolderName string `json:"root_folder_name"`
+	BlockSize      int64  `json:"block_size"`
+}
+
+func writeGDriveBotConfigSnippet(stdout io.Writer, clientID, clientSecret, refreshToken, rootFolderName string) error {
+	snippet := gdriveBotConfigSnippet{
+		BotKind: "gdrive",
+		BotConfig: gdriveOAuth2ConfigTemplate{
+			AuthType:       gdrive.AuthTypeOAuth2,
+			ClientID:       clientID,
+			ClientSecret:   clientSecret,
+			RefreshToken:   refreshToken,
+			RootFolderName: rootFolderName,
+			BlockSize:      gdrive.DefaultBlockSize,
 		},
 	}
 	encoder := json.NewEncoder(stdout)
