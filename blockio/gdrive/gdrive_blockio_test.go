@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,10 +64,14 @@ type mockDriveServer struct {
 	canceledSessions []string
 
 	onTokenRequest   func(r *http.Request) (int, map[string]any)
+	onListFiles      func(r *http.Request) (int, http.Header, string)
+	onCreateFolder   func(r *http.Request) (int, http.Header, string)
 	onUploadInitiate func(r *http.Request) (int, http.Header, string)
 	onUploadChunk    func(r *http.Request, sessionID string, attempt int) (int, http.Header, string)
 	onDownload       func(r *http.Request, fileID string) (int, http.Header, string)
 	onDelete         func(r *http.Request, fileID string) (int, http.Header, string)
+	listCalls        atomic.Int32
+	createCalls      atomic.Int32
 	chunkAttempts    map[string]int
 	activeUploads    atomic.Int32
 	maxActiveUploads atomic.Int32
@@ -106,6 +111,8 @@ func (m *mockDriveServer) handle(w http.ResponseWriter, r *http.Request) {
 		m.handleUploadSession(w, r)
 	case r.URL.Path == "/upload/drive/v3/files":
 		m.handleUploadInitiate(w, r)
+	case r.URL.Path == "/drive/v3/files":
+		m.handleFilesCollection(w, r)
 	case strings.HasPrefix(r.URL.Path, "/drive/v3/files/"):
 		m.handleFileOp(w, r)
 	default:
@@ -172,6 +179,15 @@ func (m *mockDriveServer) handleUploadInitiate(w http.ResponseWriter, r *http.Re
 	}
 	_ = json.NewDecoder(r.Body).Decode(&meta)
 	m.mu.Lock()
+	for _, parentID := range meta.Parents {
+		parent, ok := m.files[parentID]
+		if !ok || parent.trashed || parent.mimeType != folderMIMEType {
+			m.mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"errors":[{"reason":"notFound"}]}}`))
+			return
+		}
+	}
 	m.nextID++
 	sessionID := fmt.Sprintf("sess-%d", m.nextID)
 	m.sessions[sessionID] = &mockUploadSession{
@@ -181,6 +197,148 @@ func (m *mockDriveServer) handleUploadInitiate(w http.ResponseWriter, r *http.Re
 	m.mu.Unlock()
 	w.Header().Set("Location", m.uploadBaseURL()+"/sessions/"+sessionID)
 	w.WriteHeader(http.StatusOK)
+}
+
+func (m *mockDriveServer) handleFilesCollection(w http.ResponseWriter, r *http.Request) {
+	if !m.checkAuth(w, r) {
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		m.handleListFiles(w, r)
+	case http.MethodPost:
+		m.handleCreateFolder(w, r)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (m *mockDriveServer) handleListFiles(w http.ResponseWriter, r *http.Request) {
+	m.listCalls.Add(1)
+	m.mu.Lock()
+	hook := m.onListFiles
+	m.mu.Unlock()
+	if hook != nil {
+		if status, hdr, body := hook(r); status != 0 {
+			for k, vals := range hdr {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+			return
+		}
+	}
+	query := r.URL.Query().Get("q")
+	parentID := extractSingleQuotedPrefix(query, "' in parents")
+	wantName := extractSingleQuotedAfter(query, "name = '")
+
+	m.mu.Lock()
+	matched := make([]*mockDriveFile, 0)
+	for _, f := range m.files {
+		if f.trashed || f.mimeType != folderMIMEType {
+			continue
+		}
+		if parentID != "" && !slices.Contains(f.parents, parentID) {
+			continue
+		}
+		if wantName != "" && f.name != wantName {
+			continue
+		}
+		matched = append(matched, f)
+	}
+	m.mu.Unlock()
+
+	slices.SortFunc(matched, func(a, b *mockDriveFile) int {
+		if a.createdTime != b.createdTime {
+			return strings.Compare(a.createdTime, b.createdTime)
+		}
+		return strings.Compare(a.id, b.id)
+	})
+	items := make([]shardFolderItem, 0, len(matched))
+	for _, f := range matched {
+		items = append(items, shardFolderItem{ID: f.id, Name: f.name})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"files": items})
+}
+
+func (m *mockDriveServer) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
+	m.createCalls.Add(1)
+	m.mu.Lock()
+	hook := m.onCreateFolder
+	m.mu.Unlock()
+	if hook != nil {
+		if status, hdr, body := hook(r); status != 0 {
+			for k, vals := range hdr {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+			return
+		}
+	}
+	var payload struct {
+		Name     string   `json:"name"`
+		MimeType string   `json:"mimeType"`
+		Parents  []string `json:"parents"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&payload)
+
+	m.mu.Lock()
+	var inheritedDriveID string
+	for _, parentID := range payload.Parents {
+		parent, ok := m.files[parentID]
+		if !ok || parent.trashed || parent.mimeType != folderMIMEType {
+			m.mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":404,"errors":[{"reason":"notFound"}]}}`))
+			return
+		}
+		inheritedDriveID = parent.driveID
+	}
+	m.nextID++
+	folderID := fmt.Sprintf("folder_shard_%d", m.nextID)
+	m.files[folderID] = &mockDriveFile{
+		id:          folderID,
+		name:        payload.Name,
+		mimeType:    payload.MimeType,
+		parents:     payload.Parents,
+		driveID:     inheritedDriveID,
+		createdTime: time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	m.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"id": folderID})
+}
+
+func extractSingleQuotedPrefix(query, marker string) string {
+	idx := strings.Index(query, marker)
+	if idx <= 0 {
+		return ""
+	}
+	prefix := query[:idx]
+	start := strings.LastIndex(prefix, "'")
+	if start < 0 {
+		return ""
+	}
+	return prefix[start+1:]
+}
+
+func extractSingleQuotedAfter(query, prefix string) string {
+	idx := strings.Index(query, prefix)
+	if idx < 0 {
+		return ""
+	}
+	rest := query[idx+len(prefix):]
+	end := strings.Index(rest, "'")
+	if end < 0 {
+		return ""
+	}
+	return rest[:end]
 }
 
 func (m *mockDriveServer) handleUploadSession(w http.ResponseWriter, r *http.Request) {
@@ -1007,4 +1165,291 @@ func TestCheckDriveRedirectPolicy(t *testing.T) {
 		checkDriveRedirect(httpsGet, []*http.Request{httpsGet, httpsGet, httpsGet}),
 		http.ErrUseLastResponse,
 	)
+}
+
+func TestUploadPlacesBlocksInHexShardSubdirectoriesAndKeepsLegacyFlatCompat(t *testing.T) {
+	mock := newMockDriveServer(t, "root_folder", "")
+	// Seed a legacy flat block directly under root_folder to verify full read/delete compatibility.
+	mock.files["legacy_flat_1"] = &mockDriveFile{
+		id:       "legacy_flat_1",
+		name:     "legacy-uuid",
+		mimeType: "application/octet-stream",
+		parents:  []string{"root_folder"},
+		data:     []byte("legacy-flat-content"),
+	}
+
+	impl, err := newUninit(map[string]any{
+		"auth_type":      "oauth2",
+		"client_id":      "cid",
+		"client_secret":  "csec",
+		"refresh_token":  "rtok",
+		"root_folder_id": "root_folder",
+	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
+	require.NoError(t, err)
+	require.NoError(t, impl.Init(t.Context()))
+
+	// Legacy flat file still downloads and deletes with root_folder DeleteRef.
+	rc, err := impl.Download(t.Context(), "legacy_flat_1", 0)
+	require.NoError(t, err)
+	gotLegacy, err := io.ReadAll(rc)
+	require.NoError(t, rc.Close())
+	require.NoError(t, err)
+	require.Equal(t, []byte("legacy-flat-content"), gotLegacy)
+	require.NoError(t, impl.DeleteBlocks(t.Context(), []string{
+		`{"v":1,"root_folder_id":"root_folder","file_id":"legacy_flat_1"}`,
+	}))
+
+	// New uploads land in 2-hex-char shard folders under root_folder, while DeleteRef keeps root_folder.
+	res, err := impl.Upload(t.Context(), bytes.NewReader([]byte("sharded-block-data")))
+	require.NoError(t, err)
+
+	mock.mu.Lock()
+	uploaded := mock.files[res.FileKey]
+	require.NotNil(t, uploaded)
+	require.Len(t, uploaded.parents, 1)
+	shardFolderID := uploaded.parents[0]
+	require.NotEqual(t, "root_folder", shardFolderID)
+	shardFolder := mock.files[shardFolderID]
+	require.NotNil(t, shardFolder)
+	require.Equal(t, folderMIMEType, shardFolder.mimeType)
+	require.Equal(t, uploaded.name[:2], shardFolder.name)
+	require.True(t, isValidShardName(shardFolder.name))
+	require.Equal(t, []string{"root_folder"}, shardFolder.parents)
+	mock.mu.Unlock()
+
+	var ref deleteReference
+	require.NoError(t, json.Unmarshal([]byte(res.DeleteRef), &ref))
+	require.Equal(t, "root_folder", ref.RootFolderID)
+	require.Equal(t, res.FileKey, ref.FileID)
+	require.NoError(t, impl.DeleteBlocks(t.Context(), []string{res.DeleteRef}))
+}
+
+func TestInitPreloadsExistingShardFoldersAndUsesSharedDriveQuery(t *testing.T) {
+	mock := newMockDriveServer(t, "root_folder", "shared_drive_9")
+	mock.files["shard_ab_old"] = &mockDriveFile{
+		id:          "shard_ab_old",
+		name:        "ab",
+		mimeType:    folderMIMEType,
+		parents:     []string{"root_folder"},
+		driveID:     "shared_drive_9",
+		createdTime: "2026-01-01T00:00:00Z",
+	}
+	mock.files["shard_ab_new"] = &mockDriveFile{
+		id:          "shard_ab_new",
+		name:        "ab",
+		mimeType:    folderMIMEType,
+		parents:     []string{"root_folder"},
+		driveID:     "shared_drive_9",
+		createdTime: "2026-02-01T00:00:00Z",
+	}
+	mock.files["shard_cd_trashed"] = &mockDriveFile{
+		id:          "shard_cd_trashed",
+		name:        "cd",
+		mimeType:    folderMIMEType,
+		parents:     []string{"root_folder"},
+		driveID:     "shared_drive_9",
+		trashed:     true,
+		createdTime: "2026-01-01T00:00:00Z",
+	}
+	mock.files["non_shard_folder"] = &mockDriveFile{
+		id:          "non_shard_folder",
+		name:        "notes",
+		mimeType:    folderMIMEType,
+		parents:     []string{"root_folder"},
+		driveID:     "shared_drive_9",
+		createdTime: "2026-01-01T00:00:00Z",
+	}
+
+	var sawSharedDriveList atomic.Bool
+	mock.onListFiles = func(r *http.Request) (int, http.Header, string) {
+		q := r.URL.Query()
+		if q.Get("corpora") == "drive" &&
+			q.Get("driveId") == "shared_drive_9" &&
+			q.Get("includeItemsFromAllDrives") == "true" &&
+			q.Get("supportsAllDrives") == "true" {
+			sawSharedDriveList.Store(true)
+		}
+		return 0, nil, ""
+	}
+
+	impl, err := newUninit(map[string]any{
+		"auth_type":      "oauth2",
+		"client_id":      "cid",
+		"client_secret":  "csec",
+		"refresh_token":  "rtok",
+		"root_folder_id": "root_folder",
+		"drive_id":       "shared_drive_9",
+	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
+	require.NoError(t, err)
+	require.NoError(t, impl.Init(t.Context()))
+	require.True(t, sawSharedDriveList.Load())
+
+	// Preloaded "ab" returns the oldest existing folder with zero additional API calls.
+	beforeList := mock.listCalls.Load()
+	beforeCreate := mock.createCalls.Load()
+	abID, err := impl.resolveShardFolder(t.Context(), "ab")
+	require.NoError(t, err)
+	require.Equal(t, "shard_ab_old", abID)
+	require.Equal(t, beforeList, mock.listCalls.Load())
+	require.Equal(t, beforeCreate, mock.createCalls.Load())
+
+	// Trashed "cd" was ignored during preload and is freshly created on demand.
+	cdID, err := impl.resolveShardFolder(t.Context(), "cd")
+	require.NoError(t, err)
+	require.NotEqual(t, "shard_cd_trashed", cdID)
+	require.Equal(t, beforeCreate+1, mock.createCalls.Load())
+
+	// Invalid shard names rejected without network calls.
+	_, err = impl.resolveShardFolder(t.Context(), "ZZ")
+	require.ErrorIs(t, err, errInvalidShardName)
+}
+
+func TestResolveShardFolderDeduplicatesConcurrentLookupsAndHandlesLeaderCancel(t *testing.T) {
+	mock := newMockDriveServer(t, "root_folder", "")
+	mock.onCreateFolder = func(_ *http.Request) (int, http.Header, string) {
+		time.Sleep(30 * time.Millisecond)
+		return 0, nil, ""
+	}
+	impl, err := newUninit(map[string]any{
+		"auth_type":      "oauth2",
+		"client_id":      "cid",
+		"client_secret":  "csec",
+		"refresh_token":  "rtok",
+		"root_folder_id": "root_folder",
+	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
+	require.NoError(t, err)
+	require.NoError(t, impl.Init(t.Context()))
+
+	// Six concurrent lookups for "ff" must only create one folder and return identical IDs.
+	const workers = 6
+	results := make(chan string, workers)
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			id, resolveErr := impl.resolveShardFolder(t.Context(), "ff")
+			results <- id
+			errs <- resolveErr
+		})
+	}
+	wg.Wait()
+	close(results)
+	close(errs)
+	for resolveErr := range errs {
+		require.NoError(t, resolveErr)
+	}
+	firstID := <-results
+	require.NotEmpty(t, firstID)
+	for id := range results {
+		require.Equal(t, firstID, id)
+	}
+	require.Equal(t, int32(1), mock.createCalls.Load())
+
+	// If leader's ctx cancels mid-lookup, a waiting follower with a live ctx retries as leader and succeeds.
+	leaderStarted := make(chan struct{})
+	var leaderAttempt atomic.Int32
+	mock.mu.Lock()
+	mock.onListFiles = func(r *http.Request) (int, http.Header, string) {
+		if leaderAttempt.Add(1) == 1 {
+			close(leaderStarted)
+			<-r.Context().Done()
+		}
+		return 0, nil, ""
+	}
+	mock.onCreateFolder = nil
+	mock.mu.Unlock()
+
+	leaderCtx, cancelLeader := context.WithCancel(t.Context())
+	defer cancelLeader()
+	leaderErrCh := make(chan error, 1)
+	go func() {
+		_, lErr := impl.resolveShardFolder(leaderCtx, "ee")
+		leaderErrCh <- lErr
+	}()
+	<-leaderStarted
+
+	followerCh := make(chan string, 1)
+	followerErrCh := make(chan error, 1)
+	go func() {
+		id, fErr := impl.resolveShardFolder(t.Context(), "ee")
+		followerCh <- id
+		followerErrCh <- fErr
+	}()
+	// Give follower a moment to join in-flight wait, then cancel leader.
+	time.Sleep(20 * time.Millisecond)
+	cancelLeader()
+
+	require.ErrorIs(t, <-leaderErrCh, context.Canceled)
+	require.NoError(t, <-followerErrCh)
+	require.NotEmpty(t, <-followerCh)
+}
+
+func TestUploadRecoversWhenCachedShardFolderDeletedExternally(t *testing.T) {
+	mock := newMockDriveServer(t, "root_folder", "")
+	impl, err := newUninit(map[string]any{
+		"auth_type":      "oauth2",
+		"client_id":      "cid",
+		"client_secret":  "csec",
+		"refresh_token":  "rtok",
+		"root_folder_id": "root_folder",
+	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
+	require.NoError(t, err)
+	require.NoError(t, impl.Init(t.Context()))
+
+	oldID, err := impl.resolveShardFolder(t.Context(), "0a")
+	require.NoError(t, err)
+
+	// Externally delete the cached shard folder on Google Drive.
+	mock.mu.Lock()
+	delete(mock.files, oldID)
+	mock.mu.Unlock()
+
+	sessionURI, err := impl.initiateShardedUploadSession(
+		t.Context(),
+		"0a000000-0000-0000-0000-000000000001",
+		"0a",
+	)
+	require.NoError(t, err)
+	require.NotEmpty(t, sessionURI)
+
+	newID, err := impl.resolveShardFolder(t.Context(), "0a")
+	require.NoError(t, err)
+	require.NotEqual(t, oldID, newID)
+}
+
+func TestShardFolderListAndCreateRetryAuthAndRateLimit(t *testing.T) {
+	mock := newMockDriveServer(t, "root_folder", "")
+	impl, err := newUninit(map[string]any{
+		"auth_type":      "oauth2",
+		"client_id":      "cid",
+		"client_secret":  "csec",
+		"refresh_token":  "rtok",
+		"root_folder_id": "root_folder",
+	}, mock.tokenURL(), mock.apiBaseURL(), mock.uploadBaseURL(), mock.server.Client())
+	require.NoError(t, err)
+	require.NoError(t, impl.Init(t.Context()))
+
+	// Expire token and inject transient 403 rateLimitExceeded on both list and create.
+	var listHits, createHits atomic.Int32
+	mock.mu.Lock()
+	mock.validTokens = map[string]bool{}
+	mock.onListFiles = func(_ *http.Request) (int, http.Header, string) {
+		if listHits.Add(1) == 1 {
+			return http.StatusForbidden, nil, `{"error":{"code":403,"errors":[{"reason":"userRateLimitExceeded"}]}}`
+		}
+		return 0, nil, ""
+	}
+	mock.onCreateFolder = func(_ *http.Request) (int, http.Header, string) {
+		if createHits.Add(1) == 1 {
+			return http.StatusServiceUnavailable, nil, `{"error":{"code":503,"errors":[{"reason":"backendError"}]}}`
+		}
+		return 0, nil, ""
+	}
+	mock.mu.Unlock()
+
+	folderID, err := impl.resolveShardFolder(t.Context(), "1c")
+	require.NoError(t, err)
+	require.NotEmpty(t, folderID)
+	require.Equal(t, int32(2), listHits.Load())
+	require.Equal(t, int32(2), createHits.Load())
 }

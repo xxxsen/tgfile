@@ -151,12 +151,17 @@ Google Drive 后端（`gdrive`）的稳定约束：
     `drive.file` 最小权限与专用根目录）；
   - `service_account`：面向 Google Workspace Shared Drive 或域范围委派（`subject`）的
     RS256 Service Account JWT；
-- 默认单块上限 128 MiB（可配置 `1 B`～`5 GiB`）；上传使用 Google Drive Resumable Upload
-  （分片大小为 256 KiB 的整数倍，默认 8 MiB），在单次上传会话内通过 `Content-Range: bytes */*`
-  探测已提交偏移量进行幂等续传，不产生重复后端对象，失败时尽力 `DELETE` 清理未完成会话；
+- 默认单块上限 128 MiB（可配置 `1 B`～`5 GiB`）；上传块按随机 UUID 前两位自动落入
+  `root_folder_id` 下的一级十六进制分桶子目录（`00`～`ff`，懒创建并缓存，启动时预加载
+  已有分桶目录），规避 Google Drive 单目录 50 万直属子项上限；缓存分桶目录若被外部删除
+  会在发起上传会话遇到 `404` 时自动失效重建；
+- 上传使用 Google Drive Resumable Upload（分片大小为 256 KiB 的整数倍，默认 8 MiB），
+  在单次上传会话内通过 `Content-Range: bytes */*` 探测已提交偏移量进行幂等续传，不产生
+  重复后端对象，失败时尽力 `DELETE` 清理未完成会话；
 - 所有请求携带 `supportsAllDrives=true`；`Init` 校验 `root_folder_id` 存在、为未回收目录，
-  并在配置 `drive_id` 时校验归属；
-- 下载使用 `alt=media` 与标准 HTTP `Range`，`pos > 0` 时严格校验 `206` 与 `Content-Range`；
+  并在配置 `drive_id` 时校验归属，随后预加载已有分桶子目录；
+- 下载使用 `alt=media` 与标准 HTTP `Range`，按 `file_id` 直接寻址（同时兼容早期直接平铺在
+  `root_folder_id` 下的存量块），`pos > 0` 时严格校验 `206` 与 `Content-Range`；
 - 删除引用绑定 `root_folder_id`、`drive_id` 与 `file_id`，解析拒绝未知字段和身份不匹配；
   并发调用 `DELETE` 永久删除，`404` 视为幂等成功，`403 rateLimitExceeded` /
   `userRateLimitExceeded` 映射为可重试限流错误（`429` + `Retry-After`），无 47 小时过期限制。

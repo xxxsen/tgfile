@@ -190,6 +190,7 @@ bucket ACL：
 - `block_size`：缺省 `134217728`（128 MiB），范围 `1`～`5 GiB`；
 - `chunk_size`：Resumable Upload 分片大小，缺省 `8388608`（8 MiB），须为 `256 KiB` 整数倍且不超过 `256 MiB`；
 - `upload_concurrency`（1～32，默认 4）、`delete_concurrency`（1～16，默认 4）、`delete_batch_size`（1～100，默认 20）；
+- 上传分块会自动按一级十六进制子目录（`00`～`ff`）分散存放在 `root_folder_id` 下，并兼容早期直接平铺在 `root_folder_id` 下的分块；请勿手动删除 `root_folder_id` 或其分桶子目录；
 - Google 单账号每 24 小时滚动上传上限为 750 GB；使用 `drive.file` 时不要删除对应的 GCP OAuth Client ID。
 
 ## 4. WebDAV

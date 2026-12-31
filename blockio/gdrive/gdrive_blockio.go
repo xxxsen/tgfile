@@ -66,6 +66,10 @@ type gdriveBlockIO struct {
 	tokenSource       *cachedTokenSource
 	uploadSem         chan struct{}
 
+	shardMu       sync.Mutex
+	shardFolders  map[string]string
+	shardInFlight map[string]*shardCall
+
 	initMu      sync.Mutex
 	initialized atomic.Bool
 }
@@ -119,6 +123,8 @@ func newUninit(
 		client:            client,
 		tokenSource:       newCachedTokenSource(exchanger),
 		uploadSem:         make(chan struct{}, parsed.uploadConcurrency),
+		shardFolders:      make(map[string]string),
+		shardInFlight:     make(map[string]*shardCall),
 	}, nil
 }
 
@@ -148,6 +154,9 @@ func (g *gdriveBlockIO) Init(ctx context.Context) error {
 		return nil
 	}
 	if err := g.verifyRootFolder(ctx); err != nil {
+		return err
+	}
+	if err := g.preloadShardFolders(ctx); err != nil {
 		return err
 	}
 	g.initialized.Store(true)

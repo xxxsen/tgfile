@@ -34,6 +34,8 @@ var (
 	errInvalidUploadSession = errors.New("invalid gdrive upload session location")
 	errUploadIncomplete     = errors.New("gdrive upload did not return a file id")
 	errInvalidRootFolder    = errors.New("gdrive root folder is invalid or trashed")
+	errInvalidShardName     = errors.New("gdrive shard directory name is invalid")
+	errInvalidShardFolder   = errors.New("gdrive shard folder creation returned an invalid id")
 	errTokenExchange        = errors.New("gdrive token exchange failed")
 	errAuthCodeExchange     = errors.New("gdrive authorization code exchange failed")
 )
@@ -166,6 +168,11 @@ func isRetryableTransportError(err error) bool {
 	}
 	var networkError net.Error
 	return errors.As(err, &networkError) && networkError.Timeout()
+}
+
+func isHTTPStatusError(err error, status int) bool {
+	var opErr *operationError
+	return errors.As(err, &opErr) && opErr.status == status
 }
 
 func isRetryableTokenError(err error) (bool, time.Duration) {
