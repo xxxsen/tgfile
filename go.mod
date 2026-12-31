@@ -11,7 +11,7 @@ require (
 	github.com/stretchr/testify v1.10.0
 	github.com/xxxsen/common v0.1.31
 	github.com/xxxsen/mimetype v0.0.1
-	github.com/xxxsen/s3verify v0.1.0
+	github.com/xxxsen/s3verify v0.2.0
 	go.uber.org/zap v1.23.0
 )
 

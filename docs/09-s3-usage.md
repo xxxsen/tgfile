@@ -6,7 +6,7 @@
 
 ## 1. AWS CLI
 
-服务只支持 path-style endpoint；客户端使用 SigV4，region 为 `us-east-1`。
+服务只支持 path-style endpoint；客户端使用 SigV4，region 可填写任意合法值（如 `us-east-1`、`cn`、`auto` 等，下文示例使用 `us-east-1`）。
 下面的命令在仓库根目录执行，endpoint 和凭据应替换为自己的配置。
 `partNumber` 和 GetObjectAttributes 示例使用已完成的 Multipart 对象 `multipart.bin`。
 
@@ -65,7 +65,7 @@ access_key = access-key
 secret_key = secret-key
 host_base = your-tgfile.example
 host_bucket = your-tgfile.example
-bucket_location = us-east-1
+bucket_location = us-east-1  # 也可填写 auto、cn 等任意合法 region
 use_https = True
 signature_v2 = False
 check_ssl_certificate = True

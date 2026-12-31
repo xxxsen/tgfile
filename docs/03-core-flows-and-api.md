@@ -49,7 +49,9 @@ AccessControlListNotSupported。
 ## 2. SigV4 与请求完整性
 
 S3 请求可以使用 Basic Auth、SigV4 Authorization header 或 SigV4 presigned query。
-SigV4 固定使用 region `us-east-1`、service `s3`，凭据来自 `user_info`。三种认证形式
+SigV4 固定使用 service `s3`，接受客户端在 credential scope 中声明的任意合法 region
+（1～64 字节 ASCII `[a-zA-Z0-9_-]`，如 `us-east-1`、`cn`、`auto` 等，并按该 region 派生
+签名密钥校验），凭据来自 `user_info`。三种认证形式
 使用相同的 `s3:read` / `s3:write` 授权；public-read 对象只有完全未携带认证信息时才
 跳过权限判断，携带有效但无 S3 权限的凭据仍返回 AccessDenied。
 

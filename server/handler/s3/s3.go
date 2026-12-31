@@ -90,7 +90,7 @@ func NewS3Handler(fmgr filemgr.IFileManager, configs ...Config) *S3Handler {
 			SecretAccessKey: secret,
 		}, true, nil
 	})
-	verifier, err := s3verify.New(provider, s3verify.Options{Region: "us-east-1", Service: "s3"})
+	verifier, err := s3verify.New(provider, s3verify.Options{AllowAnyRegion: true, Service: "s3"})
 	if err != nil {
 		panic(fmt.Errorf("create S3 signature verifier: %w", err))
 	}

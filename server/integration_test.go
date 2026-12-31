@@ -1892,6 +1892,56 @@ func TestS3AWSV2SignerAndPresignedURLInteroperate(t *testing.T) {
 	_ = readResponse(t, response)
 }
 
+func TestS3SigV4CustomRegionsEndToEnd(t *testing.T) {
+	environment := newIntegrationEnvironment(t)
+	client := environment.server.Client()
+	credentials := aws.Credentials{AccessKeyID: "access", SecretAccessKey: "secret"}
+	signer := awsv4.NewSigner(func(options *awsv4.SignerOptions) {
+		options.DisableURIPathEscaping = true
+	})
+
+	for _, region := range []string{"cn", "auto", "ap-east-1"} {
+		t.Run(region, func(t *testing.T) {
+			content := []byte("custom-region-payload-" + region)
+			hashBytes := sha256.Sum256(content)
+			payloadHash := hex.EncodeToString(hashBytes[:])
+			objectURL := environment.server.URL + "/private-data/region-" + region + ".txt"
+
+			putReq, err := http.NewRequestWithContext(t.Context(), http.MethodPut, objectURL, bytes.NewReader(content))
+			require.NoError(t, err)
+			putReq.Header.Set("X-Amz-Content-Sha256", payloadHash)
+			require.NoError(t, signer.SignHTTP(t.Context(), credentials, putReq, payloadHash, "s3", region, time.Now()))
+			putResp, err := client.Do(putReq)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, putResp.StatusCode)
+			_ = readResponse(t, putResp)
+
+			getReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, objectURL, nil)
+			require.NoError(t, err)
+			query := getReq.URL.Query()
+			query.Set("X-Amz-Expires", "300")
+			getReq.URL.RawQuery = query.Encode()
+			signedURL, signedHeaders, err := signer.PresignHTTP(
+				t.Context(),
+				credentials,
+				getReq,
+				"UNSIGNED-PAYLOAD",
+				"s3",
+				region,
+				time.Now(),
+			)
+			require.NoError(t, err)
+			presignedReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, signedURL, nil)
+			require.NoError(t, err)
+			presignedReq.Header = signedHeaders
+			getResp, err := client.Do(presignedReq)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, getResp.StatusCode)
+			require.Equal(t, content, readResponse(t, getResp))
+		})
+	}
+}
+
 func queryIntegrationCount(
 	t *testing.T,
 	database database.IDatabase,
