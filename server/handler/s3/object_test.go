@@ -2,14 +2,19 @@ package s3
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsv4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
@@ -409,4 +414,115 @@ func TestObjectAttributeRequestParsingIsStrictAndBounded(t *testing.T) {
 	require.Equal(t, objectAttributeSet{}, parsedAttributes)
 	require.Zero(t, parsedMarker)
 	require.Zero(t, parsedMaxParts)
+}
+
+func TestSigV4AuthorizationAcceptsArbitraryValidRegionsAndRejectsInvalidOnes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	authorizer, err := authz.New(map[string][]string{
+		"writer": {string(authz.S3Read), string(authz.S3Write)},
+	})
+	require.NoError(t, err)
+	handler := NewS3Handler(nil, Config{
+		Buckets:    []Bucket{{Name: "private", ACL: BucketACLPrivate}},
+		Users:      map[string]string{"writer": "writer-secret"},
+		Authorizer: authorizer,
+	})
+	creds := aws.Credentials{AccessKeyID: "writer", SecretAccessKey: "writer-secret"}
+	signer := awsv4.NewSigner(func(options *awsv4.SignerOptions) {
+		options.DisableURIPathEscaping = true
+	})
+
+	for _, region := range []string{"us-east-1", "cn", "auto", "ap-southeast-1"} {
+		t.Run("header/"+region, func(t *testing.T) {
+			body := []byte("payload-" + region)
+			sum := sha256.Sum256(body)
+			payloadHash := hex.EncodeToString(sum[:])
+			request := httptest.NewRequestWithContext(
+				t.Context(),
+				http.MethodPut,
+				"https://s3.example.test/private/obj.txt",
+				bytes.NewReader(body),
+			)
+			request.Header.Set("X-Amz-Content-Sha256", payloadHash)
+			require.NoError(t, signer.SignHTTP(t.Context(), creds, request, payloadHash, "s3", region, time.Now()))
+
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = request
+			identity, apiError := handler.Authorize(ctx, true, authz.S3Write)
+			require.Nil(t, apiError)
+			require.Equal(t, "writer", identity.Username)
+			got, readErr := io.ReadAll(ctx.Request.Body)
+			require.NoError(t, readErr)
+			require.Equal(t, body, got)
+		})
+
+		t.Run("presigned/"+region, func(t *testing.T) {
+			request := httptest.NewRequestWithContext(
+				t.Context(),
+				http.MethodGet,
+				"https://s3.example.test/private/obj.txt?X-Amz-Expires=300",
+				nil,
+			)
+			signedURL, signedHeaders, signErr := signer.PresignHTTP(
+				t.Context(),
+				creds,
+				request,
+				"UNSIGNED-PAYLOAD",
+				"s3",
+				region,
+				time.Now(),
+			)
+			require.NoError(t, signErr)
+			presignedReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, signedURL, nil)
+			presignedReq.Header = signedHeaders
+
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = presignedReq
+			identity, apiError := handler.Authorize(ctx, true, authz.S3Read)
+			require.Nil(t, apiError)
+			require.Equal(t, "writer", identity.Username)
+		})
+	}
+
+	// Wrong secret key with custom region fails with SignatureDoesNotMatch.
+	badCreds := aws.Credentials{AccessKeyID: "writer", SecretAccessKey: "wrong-secret"}
+	badSigner := awsv4.NewSigner(func(options *awsv4.SignerOptions) {
+		options.DisableURIPathEscaping = true
+	})
+	sum := sha256.Sum256(nil)
+	emptyHash := hex.EncodeToString(sum[:])
+	badSigReq := httptest.NewRequestWithContext(
+		t.Context(),
+		http.MethodGet,
+		"https://s3.example.test/private/obj.txt",
+		nil,
+	)
+	badSigReq.Header.Set("X-Amz-Content-Sha256", emptyHash)
+	require.NoError(t, badSigner.SignHTTP(t.Context(), badCreds, badSigReq, emptyHash, "s3", "auto", time.Now()))
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = badSigReq
+	_, apiError := handler.Authorize(ctx, true, authz.S3Read)
+	require.NotNil(t, apiError)
+	require.Equal(t, http.StatusForbidden, apiError.HTTPStatus)
+	require.Equal(t, "SignatureDoesNotMatch", apiError.Code)
+
+	// Malformed region fails with AuthorizationHeaderMalformed.
+	badRegionReq := httptest.NewRequestWithContext(
+		t.Context(),
+		http.MethodGet,
+		"https://s3.example.test/private/obj.txt",
+		nil,
+	)
+	badRegionReq.Header.Set("X-Amz-Content-Sha256", emptyHash)
+	require.NoError(t, signer.SignHTTP(t.Context(), creds, badRegionReq, emptyHash, "s3", "auto", time.Now()))
+	badRegionReq.Header.Set(
+		"Authorization",
+		strings.Replace(badRegionReq.Header.Get("Authorization"), "/auto/s3/", "/bad*region/s3/", 1),
+	)
+	ctx, _ = gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = badRegionReq
+	_, apiError = handler.Authorize(ctx, true, authz.S3Read)
+	require.NotNil(t, apiError)
+	require.Equal(t, http.StatusBadRequest, apiError.HTTPStatus)
+	require.Equal(t, "AuthorizationHeaderMalformed", apiError.Code)
 }
